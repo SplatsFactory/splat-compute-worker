@@ -1,0 +1,13 @@
+{
+  "ok": true,
+  "authValid": true,
+  "protocolVersion": 1,
+  "provider": "colab-bridge",
+  "colab": {
+    "binaryAvailable": true,
+    "signedIn": true,
+    "unitsRemaining": 990.89,
+    "burnRatePerHour": 0.0,
+    "activeSessions": 0
+  }
+}

@@ -1,0 +1,50 @@
+{
+  "jobId": "job-recon-multicam-0001",
+  "stage": "reconstruct",
+  "attemptId": "attempt-multicam-01",
+  "sourceCaptureId": "capture-harbor-rig-01",
+  "componentId": null,
+  "captureSessionId": "session-harbor-rig-01",
+  "runsProductLoop": false,
+  "reuseCachedCapture": true,
+  "reconstructionConfig": {
+    "solver": "glomap",
+    "matcher": "pairs",
+    "cameraModel": "SIMPLE_RADIAL",
+    "singleCamera": false,
+    "useGpu": true,
+    "cameraGrouping": "per_folder",
+    "cameraModelsByGroup": {
+      "cam-01-wide": "SIMPLE_RADIAL",
+      "cam-02-ultra": "OPENCV_FISHEYE",
+      "cam-03-tele": "OPENCV"
+    },
+    "matchPairsPath": "colmap-match-pairs.txt"
+  },
+  "files": [
+    {
+      "role": "capture",
+      "relativePath": "cam-01-wide/frame_0001.jpg",
+      "byteCount": 512000,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "role": "capture",
+      "relativePath": "cam-02-ultra/frame_0001.jpg",
+      "byteCount": 498120,
+      "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    {
+      "role": "capture",
+      "relativePath": "cam-03-tele/frame_0001.jpg",
+      "byteCount": 524288,
+      "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    },
+    {
+      "role": "reconstruction",
+      "relativePath": "colmap-match-pairs.txt",
+      "byteCount": 256,
+      "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    }
+  ]
+}

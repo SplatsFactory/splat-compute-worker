@@ -1,0 +1,1384 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://splats.factory/schemas/compute-http-v1/protocol.schema.json",
+  "title": "Splats Compute HTTP v1 Wire Contract",
+  "description": "Single-source-of-truth JSON Schema (Draft 2020-12) for Splats Compute HTTP v1 endpoints, SSE events, error responses, and local Rust<->Python GPU kernel IPC envelopes.",
+  "anyOf": [
+    { "$ref": "#/$defs/HealthResponse" },
+    { "$ref": "#/$defs/StatusResponse" },
+    { "$ref": "#/$defs/JobSubmission" },
+    { "$ref": "#/$defs/JobCreatedResponse" },
+    { "$ref": "#/$defs/FileUploadResponse" },
+    { "$ref": "#/$defs/JobListResponse" },
+    { "$ref": "#/$defs/JobStatusResponse" },
+    { "$ref": "#/$defs/JobEvent" },
+    { "$ref": "#/$defs/SseHeartbeatEvent" },
+    { "$ref": "#/$defs/ErrorResponse" },
+    { "$ref": "#/$defs/KernelJobInput" },
+    { "$ref": "#/$defs/KernelNDJSONEvent" }
+  ],
+  "$defs": {
+    "ProtocolVersion": {
+      "type": "integer",
+      "const": 1,
+      "description": "Wire protocol version. Additive optional fields may be introduced under v1 without breaking existing consumers."
+    },
+    "JobId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+      "not": {
+        "pattern": "\\.\\."
+      },
+      "description": "Single canonical job identifier without path separators or '..'."
+    },
+    "NonBlankString": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "RelativePosixPath": {
+      "type": "string",
+      "minLength": 1,
+      "not": {
+        "anyOf": [
+          { "pattern": "^/" },
+          { "pattern": "\\\\" },
+          { "pattern": "\\u0000" },
+          { "const": "." },
+          { "const": ".." },
+          { "pattern": "(^|/)\\.\\.($|/)" }
+        ]
+      },
+      "description": "Relative POSIX path with no leading slash, backslashes, null bytes, or '..' traversal segments."
+    },
+    "Sha256Hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Lowercase 64-character hexadecimal SHA-256 digest."
+    },
+    "Iso8601UtcTimestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$",
+      "description": "ISO-8601 UTC timestamp (canonical emitters use 'Z' suffix)."
+    },
+    "CameraModelName": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Za-z][A-Za-z0-9_-]*$",
+      "description": "COLMAP camera model name on input (normalized uppercase with underscores, e.g. 'simple-radial' -> 'SIMPLE_RADIAL')."
+    },
+    "NormalizedCameraModelName": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Z][A-Z0-9_]*$",
+      "description": "Normalized uppercase COLMAP camera model name."
+    },
+    "CameraGroupName": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[^\\s/\\\\\\u0000](.*[^\\s/\\\\\\u0000])?$",
+      "not": {
+        "anyOf": [
+          { "const": "." },
+          { "pattern": "\\.\\." },
+          { "pattern": "[/\\\\\\u0000]" }
+        ]
+      },
+      "description": "Single top-level folder prefix identifying a camera group (no separators, traversal, or leading/trailing whitespace)."
+    },
+    "CameraPinId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+      "not": {
+        "pattern": "\\.\\."
+      },
+      "description": "Canonical 1..64 char target camera pin identifier."
+    },
+    "JobStage": {
+      "type": "string",
+      "enum": ["reconstruct", "train", "refine"]
+    },
+    "JobState": {
+      "type": "string",
+      "enum": [
+        "uploading",
+        "queued",
+        "running",
+        "succeeded",
+        "failed",
+        "cancelled",
+        "interrupted"
+      ]
+    },
+    "TerminalJobState": {
+      "type": "string",
+      "enum": ["succeeded", "failed", "cancelled", "interrupted"]
+    },
+    "FileRole": {
+      "type": "string",
+      "enum": ["capture", "reconstruction", "splat"]
+    },
+    "EventKind": {
+      "type": "string",
+      "enum": [
+        "started",
+        "loading",
+        "progress",
+        "artifact",
+        "eval",
+        "warning",
+        "log",
+        "finished",
+        "cancelled",
+        "failed"
+      ]
+    },
+    "JobPhase": {
+      "type": "string",
+      "enum": [
+        "queued",
+        "uploading",
+        "loading",
+        "running",
+        "reconstructing",
+        "training",
+        "refining",
+        "exporting",
+        "completed",
+        "failed",
+        "cancelled"
+      ]
+    },
+    "ArtifactKind": {
+      "type": "string",
+      "enum": [
+        "preview-splat",
+        "preview-render",
+        "sparse-snapshot",
+        "reconstruction-bundle",
+        "splat-ply",
+        "training-checkpoint"
+      ]
+    },
+    "RefineMode": {
+      "type": "string",
+      "enum": [
+        "repair_artifacts",
+        "water_reflective",
+        "fill_angles",
+        "sky_outpaint"
+      ]
+    },
+    "RefineModelId": {
+      "type": "string",
+      "enum": ["difix_ref", "genfusion", "mock"]
+    },
+    "RefineLicense": {
+      "type": "string",
+      "enum": ["non-commercial", "commercial"]
+    },
+    "RefineStrength": {
+      "type": "string",
+      "enum": ["conservative", "balanced", "aggressive"]
+    },
+    "CoordinateSpace": {
+      "type": "string",
+      "enum": ["parent-ply-v1"]
+    },
+    "SurfaceConstraintKind": {
+      "type": "string",
+      "enum": ["water", "glass"]
+    },
+    "CameraGrouping": {
+      "type": "string",
+      "enum": ["single", "auto", "per_folder"]
+    },
+    "ReconstructionMatcher": {
+      "type": "string",
+      "enum": ["exhaustive", "sequential", "pairs"]
+    },
+    "ReconstructionSolver": {
+      "type": "string",
+      "enum": ["glomap", "colmap"]
+    },
+    "ErrorCode": {
+      "type": "string",
+      "enum": [
+        "unauthorized",
+        "unsupportedTransferEncoding",
+        "invalidContentLength",
+        "payloadTooLarge",
+        "incompleteBody",
+        "unknownJob",
+        "unknownArtifact",
+        "notFound",
+        "missingFiles",
+        "jobConflict",
+        "insufficientStorage",
+        "invalidSubmission",
+        "transferFailed",
+        "invalidState",
+        "internalError"
+      ]
+    },
+    "HealthGpuInfo": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["deviceName", "vramTotalBytes", "driverVersion"],
+      "properties": {
+        "deviceName": { "type": "string", "minLength": 1 },
+        "vramTotalBytes": { "type": ["integer", "null"], "minimum": 0 },
+        "driverVersion": { "type": ["string", "null"] },
+        "utilizationPercent": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "maximum": 100
+        },
+        "vramUsedBytes": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    },
+    "WorkerCapabilities": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "reconstruct",
+        "glomap",
+        "train",
+        "refine",
+        "previewSplat",
+        "previewRenders",
+        "resumableUpload",
+        "rangeDownload",
+        "sseEvents"
+      ],
+      "properties": {
+        "reconstruct": { "type": "boolean" },
+        "glomap": { "type": "boolean" },
+        "train": { "type": "boolean" },
+        "refine": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/RefineModelId" },
+          "uniqueItems": true
+        },
+        "previewSplat": { "type": "boolean" },
+        "previewRenders": { "type": "boolean" },
+        "resumableUpload": { "type": "boolean" },
+        "rangeDownload": { "type": "boolean" },
+        "sseEvents": { "type": "boolean" }
+      }
+    },
+    "RefineModelDescriptor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "modes",
+        "license",
+        "requiresReferenceFrames",
+        "requiresReconstruction"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/RefineModelId" },
+        "modes": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/RefineMode" }
+        },
+        "license": { "$ref": "#/$defs/RefineLicense" },
+        "requiresReferenceFrames": { "type": "boolean" },
+        "requiresReconstruction": { "type": "boolean" }
+      }
+    },
+    "HealthResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ok",
+        "protocolVersion",
+        "workerId",
+        "provider",
+        "gpu",
+        "capabilities",
+        "refineModels"
+      ],
+      "properties": {
+        "ok": { "type": "boolean" },
+        "protocolVersion": { "$ref": "#/$defs/ProtocolVersion" },
+        "workerId": { "$ref": "#/$defs/NonBlankString" },
+        "provider": { "$ref": "#/$defs/NonBlankString" },
+        "gpu": {
+          "oneOf": [{ "$ref": "#/$defs/HealthGpuInfo" }, { "type": "null" }]
+        },
+        "capabilities": { "$ref": "#/$defs/WorkerCapabilities" },
+        "refineModels": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/RefineModelDescriptor" }
+        },
+        "reason": { "type": ["string", "null"] }
+      }
+    },
+    "ColabStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "binaryAvailable",
+        "signedIn",
+        "unitsRemaining",
+        "burnRatePerHour",
+        "activeSessions"
+      ],
+      "properties": {
+        "binaryAvailable": { "type": "boolean" },
+        "signedIn": { "type": "boolean" },
+        "unitsRemaining": { "type": ["number", "null"], "minimum": 0 },
+        "burnRatePerHour": { "type": ["number", "null"], "minimum": 0 },
+        "activeSessions": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    },
+    "StatusResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ok", "authValid", "protocolVersion", "provider"],
+      "properties": {
+        "ok": { "type": "boolean" },
+        "authValid": { "type": "boolean" },
+        "protocolVersion": { "$ref": "#/$defs/ProtocolVersion" },
+        "provider": { "$ref": "#/$defs/NonBlankString" },
+        "colab": {
+          "oneOf": [{ "$ref": "#/$defs/ColabStatus" }, { "type": "null" }]
+        }
+      }
+    },
+    "FileManifestEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["role", "relativePath", "byteCount", "sha256"],
+      "properties": {
+        "role": { "$ref": "#/$defs/FileRole" },
+        "relativePath": { "$ref": "#/$defs/RelativePosixPath" },
+        "byteCount": { "type": "integer", "minimum": 0 },
+        "sha256": { "$ref": "#/$defs/Sha256Hex" }
+      }
+    },
+    "FileUploadResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "role",
+        "relativePath",
+        "receivedBytes",
+        "complete",
+        "sha256Verified"
+      ],
+      "properties": {
+        "role": { "$ref": "#/$defs/FileRole" },
+        "relativePath": { "$ref": "#/$defs/RelativePosixPath" },
+        "receivedBytes": { "type": "integer", "minimum": 0 },
+        "complete": { "type": "boolean" },
+        "sha256Verified": { "type": "boolean" }
+      }
+    },
+    "ReconstructionConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "solver": { "$ref": "#/$defs/ReconstructionSolver" },
+        "matcher": {
+          "oneOf": [
+            { "$ref": "#/$defs/ReconstructionMatcher" },
+            { "type": "null" }
+          ]
+        },
+        "cameraModel": { "$ref": "#/$defs/CameraModelName" },
+        "singleCamera": { "type": "boolean" },
+        "useGpu": { "type": "boolean" },
+        "cameraGrouping": {
+          "oneOf": [{ "$ref": "#/$defs/CameraGrouping" }, { "type": "null" }]
+        },
+        "cameraModelsByGroup": {
+          "oneOf": [
+            {
+              "type": "object",
+              "propertyNames": { "$ref": "#/$defs/CameraGroupName" },
+              "additionalProperties": { "$ref": "#/$defs/CameraModelName" }
+            },
+            { "type": "null" }
+          ]
+        },
+        "matchPairsPath": {
+          "oneOf": [
+            { "$ref": "#/$defs/RelativePosixPath" },
+            { "type": "null" }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "matcher": { "const": "pairs" } },
+            "required": ["matcher"]
+          },
+          "then": {
+            "required": ["matchPairsPath"],
+            "properties": {
+              "matchPairsPath": { "$ref": "#/$defs/RelativePosixPath" }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "matchPairsPath": { "type": "string" } },
+            "required": ["matchPairsPath"]
+          },
+          "then": {
+            "properties": {
+              "matcher": {
+                "enum": ["pairs", null]
+              }
+            }
+          }
+        }
+      ]
+    },
+    "TrainingConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "trainer": { "$ref": "#/$defs/NonBlankString" },
+        "iterations": { "type": "integer", "minimum": 1 },
+        "maxSplats": { "type": "integer", "minimum": 1 },
+        "maxResolution": { "type": "integer", "minimum": 1 },
+        "previewIntervalSteps": { "type": "integer", "minimum": 0 },
+        "previewMaxSplats": { "type": "integer", "minimum": 1 },
+        "previewRenderIntervalSteps": { "type": "integer", "minimum": 0 },
+        "scenePrep": {
+          "type": ["object", "null"],
+          "additionalProperties": true
+        }
+      }
+    },
+    "SurfaceConstraint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "center",
+        "rotationXYZW",
+        "halfExtentsXZ",
+        "thicknessMeters"
+      ],
+      "description": "Finite oriented bounding box (OBB) constraint for water or glass surfaces. rotationXYZW must be a normalized unit quaternion (|norm - 1| <= 1e-3).",
+      "properties": {
+        "kind": { "$ref": "#/$defs/SurfaceConstraintKind" },
+        "center": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": { "type": "number" }
+        },
+        "rotationXYZW": {
+          "type": "array",
+          "minItems": 4,
+          "maxItems": 4,
+          "items": { "type": "number" }
+        },
+        "halfExtentsXZ": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": { "type": "number", "exclusiveMinimum": 0 }
+        },
+        "thicknessMeters": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 100
+        }
+      }
+    },
+    "WorldToCameraMatrix": {
+      "description": "Row-major 4x4 rigid OpenCV worldToCamera matrix (nested 4x4 or flat 16 floats). Semantic invariants: upper-left 3x3 R is orthonormal (|R^T R - I| <= 1e-3) with det(R) = +1 (|det - 1| <= 1e-3), and bottom row is [0, 0, 0, 1] (tol 1e-5).",
+      "oneOf": [
+        {
+          "type": "array",
+          "minItems": 4,
+          "maxItems": 4,
+          "items": {
+            "type": "array",
+            "minItems": 4,
+            "maxItems": 4,
+            "items": { "type": "number" }
+          }
+        },
+        {
+          "type": "array",
+          "minItems": 16,
+          "maxItems": 16,
+          "items": { "type": "number" }
+        }
+      ]
+    },
+    "TargetCameraPin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "worldToCamera",
+        "width",
+        "height",
+        "fx",
+        "fy",
+        "cx",
+        "cy"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/CameraPinId" },
+        "worldToCamera": { "$ref": "#/$defs/WorldToCameraMatrix" },
+        "width": { "type": "integer", "minimum": 1, "maximum": 16384 },
+        "height": { "type": "integer", "minimum": 1, "maximum": 16384 },
+        "fx": { "type": "number", "exclusiveMinimum": 0 },
+        "fy": { "type": "number", "exclusiveMinimum": 0 },
+        "cx": { "type": "number" },
+        "cy": { "type": "number" }
+      }
+    },
+    "RefineConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "model"],
+      "properties": {
+        "mode": { "$ref": "#/$defs/RefineMode" },
+        "model": { "$ref": "#/$defs/RefineModelId" },
+        "strength": { "$ref": "#/$defs/RefineStrength" },
+        "distillSteps": { "type": "integer", "minimum": 1, "maximum": 20000 },
+        "anchorRealViewWeight": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "previewIntervalSteps": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20000
+        },
+        "coordinateSpace": { "$ref": "#/$defs/CoordinateSpace" },
+        "metersPerSourceUnit": {
+          "oneOf": [
+            { "type": "number", "exclusiveMinimum": 0 },
+            { "type": "null" }
+          ]
+        },
+        "surfaceConstraints": {
+          "oneOf": [
+            {
+              "type": "array",
+              "maxItems": 64,
+              "items": { "$ref": "#/$defs/SurfaceConstraint" }
+            },
+            { "type": "null" }
+          ]
+        },
+        "targetCameras": {
+          "oneOf": [
+            {
+              "type": "array",
+              "maxItems": 12,
+              "items": { "$ref": "#/$defs/TargetCameraPin" }
+            },
+            { "type": "null" }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "surfaceConstraints": { "type": "array", "minItems": 1 }
+            },
+            "required": ["surfaceConstraints"]
+          },
+          "then": {
+            "required": ["metersPerSourceUnit"],
+            "properties": {
+              "metersPerSourceUnit": { "type": "number", "exclusiveMinimum": 0 }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "mode": { "const": "fill_angles" } },
+            "required": ["mode"]
+          },
+          "then": {
+            "required": ["targetCameras"],
+            "properties": {
+              "targetCameras": {
+                "type": "array",
+                "minItems": 3,
+                "maxItems": 12
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "model": { "const": "genfusion" } },
+            "required": ["model"]
+          },
+          "then": {
+            "properties": {
+              "mode": {
+                "enum": [
+                  "repair_artifacts",
+                  "water_reflective",
+                  "fill_angles"
+                ]
+              }
+            }
+          }
+        }
+      ]
+    },
+    "JobSubmission": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["stage", "attemptId", "sourceCaptureId", "files"],
+      "properties": {
+        "jobId": {
+          "oneOf": [{ "$ref": "#/$defs/JobId" }, { "type": "null" }]
+        },
+        "stage": { "$ref": "#/$defs/JobStage" },
+        "attemptId": { "$ref": "#/$defs/NonBlankString" },
+        "sourceCaptureId": { "$ref": "#/$defs/NonBlankString" },
+        "componentId": { "type": ["string", "null"] },
+        "captureSessionId": { "type": ["string", "null"] },
+        "runsProductLoop": { "type": "boolean" },
+        "reuseCachedCapture": { "type": "boolean" },
+        "reconstructionConfig": {
+          "oneOf": [
+            { "$ref": "#/$defs/ReconstructionConfig" },
+            { "type": "null" }
+          ]
+        },
+        "trainingConfig": {
+          "oneOf": [
+            { "$ref": "#/$defs/TrainingConfig" },
+            { "type": "null" }
+          ]
+        },
+        "refineConfig": {
+          "oneOf": [{ "$ref": "#/$defs/RefineConfig" }, { "type": "null" }]
+        },
+        "files": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/FileManifestEntry" }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "stage": { "const": "refine" } },
+            "required": ["stage"]
+          },
+          "then": {
+            "required": ["refineConfig"],
+            "properties": {
+              "refineConfig": { "$ref": "#/$defs/RefineConfig" },
+              "files": {
+                "allOf": [
+                  {
+                    "contains": {
+                      "type": "object",
+                      "properties": { "role": { "const": "splat" } },
+                      "required": ["role"]
+                    },
+                    "minContains": 1,
+                    "maxContains": 1
+                  },
+                  {
+                    "contains": {
+                      "type": "object",
+                      "properties": {
+                        "role": { "const": "splat" },
+                        "relativePath": { "pattern": "\\.[Pp][Ll][Yy]$" },
+                        "byteCount": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 4294967296
+                        }
+                      },
+                      "required": ["role", "relativePath", "byteCount"]
+                    },
+                    "minContains": 1,
+                    "maxContains": 1
+                  }
+                ]
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "files": {
+                "not": {
+                  "contains": {
+                    "type": "object",
+                    "properties": { "role": { "const": "splat" } },
+                    "required": ["role"]
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "stage": { "const": "refine" },
+              "refineConfig": {
+                "type": "object",
+                "properties": {
+                  "model": { "enum": ["difix_ref", "genfusion"] }
+                },
+                "required": ["model"]
+              }
+            },
+            "required": ["stage", "refineConfig"]
+          },
+          "then": {
+            "properties": {
+              "files": {
+                "allOf": [
+                  {
+                    "contains": {
+                      "type": "object",
+                      "properties": { "role": { "const": "capture" } },
+                      "required": ["role"]
+                    },
+                    "minContains": 1
+                  },
+                  {
+                    "contains": {
+                      "type": "object",
+                      "properties": { "role": { "const": "reconstruction" } },
+                      "required": ["role"]
+                    },
+                    "minContains": 1
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ]
+    },
+    "JobCreatedResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "jobId",
+        "stage",
+        "state",
+        "lastEventSequence",
+        "acceptedFiles",
+        "missingFiles",
+        "chunkSizeBytes",
+        "heartbeatIntervalSeconds"
+      ],
+      "properties": {
+        "jobId": { "$ref": "#/$defs/JobId" },
+        "stage": { "$ref": "#/$defs/JobStage" },
+        "state": { "$ref": "#/$defs/JobState" },
+        "lastEventSequence": { "type": "integer", "minimum": 0 },
+        "acceptedFiles": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/FileManifestEntry" }
+        },
+        "missingFiles": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/FileManifestEntry" }
+        },
+        "chunkSizeBytes": { "type": "integer", "minimum": 1 },
+        "heartbeatIntervalSeconds": { "type": "number", "exclusiveMinimum": 0 }
+      }
+    },
+    "CameraGroupStats": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "group",
+        "totalImages",
+        "registeredImages",
+        "cameraModel"
+      ],
+      "properties": {
+        "group": { "type": "string", "minLength": 1 },
+        "totalImages": { "type": "integer", "minimum": 0 },
+        "registeredImages": { "type": "integer", "minimum": 0 },
+        "cameraModel": { "$ref": "#/$defs/NormalizedCameraModelName" }
+      }
+    },
+    "TrainingTelemetry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "backendName",
+        "currentStep",
+        "totalSteps",
+        "activeSplatCount",
+        "maxSplatCount"
+      ],
+      "properties": {
+        "backendName": { "type": "string", "minLength": 1 },
+        "deviceName": { "type": ["string", "null"] },
+        "currentStep": { "type": "integer", "minimum": 0 },
+        "totalSteps": { "type": "integer", "minimum": 1 },
+        "activeSplatCount": { "type": "integer", "minimum": 0 },
+        "maxSplatCount": { "type": "integer", "minimum": 0 },
+        "stepsPerSecond": { "type": ["number", "null"], "minimum": 0 },
+        "elapsedSeconds": { "type": ["number", "null"], "minimum": 0 },
+        "loss": { "type": ["number", "null"] },
+        "psnr": { "type": ["number", "null"] }
+      }
+    },
+    "ReconstructionTelemetry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["solver", "stageName"],
+      "properties": {
+        "solver": { "type": "string", "minLength": 1 },
+        "stageName": { "type": "string", "minLength": 1 },
+        "currentBlock": { "type": ["integer", "null"], "minimum": 0 },
+        "totalBlocks": { "type": ["integer", "null"], "minimum": 0 },
+        "secondsPerBlock": { "type": ["number", "null"], "minimum": 0 },
+        "registeredImages": { "type": ["integer", "null"], "minimum": 0 },
+        "totalImages": { "type": ["integer", "null"], "minimum": 0 },
+        "sparsePointCount": { "type": ["integer", "null"], "minimum": 0 },
+        "meanReprojectionError": { "type": ["number", "null"], "minimum": 0 },
+        "cameraGroups": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": { "$ref": "#/$defs/CameraGroupStats" }
+            },
+            { "type": "null" }
+          ]
+        }
+      }
+    },
+    "EvalTelemetry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode",
+        "model",
+        "baselineHoldoutPsnr",
+        "refinedHoldoutPsnr",
+        "psnrDeltaDb",
+        "meanVoidFraction"
+      ],
+      "properties": {
+        "mode": { "$ref": "#/$defs/RefineMode" },
+        "model": { "$ref": "#/$defs/RefineModelId" },
+        "baselineHoldoutPsnr": { "type": ["number", "null"] },
+        "refinedHoldoutPsnr": { "type": ["number", "null"] },
+        "psnrDeltaDb": { "type": ["number", "null"] },
+        "meanVoidFraction": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "maximum": 1
+        }
+      }
+    },
+    "GpuTelemetry": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "providerName": { "type": ["string", "null"] },
+        "deviceName": { "type": ["string", "null"] },
+        "utilizationPercent": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "maximum": 100
+        },
+        "vramUsedBytes": { "type": ["integer", "null"], "minimum": 0 },
+        "vramTotalBytes": { "type": ["integer", "null"], "minimum": 0 },
+        "computeUnitsUsed": { "type": ["number", "null"], "minimum": 0 },
+        "computeUnitRatePerHour": { "type": ["number", "null"], "minimum": 0 },
+        "estimatedRemainingSeconds": {
+          "type": ["number", "null"],
+          "minimum": 0
+        }
+      }
+    },
+    "ArtifactMetadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind",
+        "label",
+        "relativePath",
+        "byteCount",
+        "sha256",
+        "contentType"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/NonBlankString" },
+        "kind": { "$ref": "#/$defs/ArtifactKind" },
+        "label": { "$ref": "#/$defs/NonBlankString" },
+        "relativePath": { "$ref": "#/$defs/RelativePosixPath" },
+        "byteCount": { "type": "integer", "minimum": 0 },
+        "sha256": { "$ref": "#/$defs/Sha256Hex" },
+        "contentType": { "$ref": "#/$defs/NonBlankString" },
+        "createdAt": {
+          "oneOf": [
+            { "$ref": "#/$defs/Iso8601UtcTimestamp" },
+            { "type": "null" }
+          ]
+        },
+        "step": { "type": ["integer", "null"], "minimum": 0 },
+        "cameraName": { "type": ["string", "null"] },
+        "psnr": { "type": ["number", "null"] }
+      }
+    },
+    "JobResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "message", "artifacts"],
+      "properties": {
+        "status": { "$ref": "#/$defs/TerminalJobState" },
+        "message": { "type": "string" },
+        "artifacts": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ArtifactMetadata" }
+        },
+        "cameraGroups": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": { "$ref": "#/$defs/CameraGroupStats" }
+            },
+            { "type": "null" }
+          ]
+        }
+      }
+    },
+    "JobTelemetry": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "training": {
+          "oneOf": [
+            { "$ref": "#/$defs/TrainingTelemetry" },
+            { "type": "null" }
+          ]
+        },
+        "reconstruction": {
+          "oneOf": [
+            { "$ref": "#/$defs/ReconstructionTelemetry" },
+            { "type": "null" }
+          ]
+        },
+        "eval": {
+          "oneOf": [{ "$ref": "#/$defs/EvalTelemetry" }, { "type": "null" }]
+        },
+        "gpu": {
+          "oneOf": [{ "$ref": "#/$defs/GpuTelemetry" }, { "type": "null" }]
+        }
+      }
+    },
+    "JobSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "jobId",
+        "stage",
+        "attemptId",
+        "sourceCaptureId",
+        "captureSessionId",
+        "state",
+        "lastEventSequence",
+        "message",
+        "updatedAt",
+        "heartbeatAt",
+        "telemetry"
+      ],
+      "properties": {
+        "jobId": { "$ref": "#/$defs/JobId" },
+        "stage": { "$ref": "#/$defs/JobStage" },
+        "attemptId": { "$ref": "#/$defs/NonBlankString" },
+        "sourceCaptureId": { "$ref": "#/$defs/NonBlankString" },
+        "captureSessionId": { "type": ["string", "null"] },
+        "state": { "$ref": "#/$defs/JobState" },
+        "lastEventSequence": { "type": "integer", "minimum": 0 },
+        "message": { "type": ["string", "null"] },
+        "updatedAt": { "$ref": "#/$defs/Iso8601UtcTimestamp" },
+        "heartbeatAt": {
+          "oneOf": [
+            { "$ref": "#/$defs/Iso8601UtcTimestamp" },
+            { "type": "null" }
+          ]
+        },
+        "telemetry": { "$ref": "#/$defs/JobTelemetry" }
+      }
+    },
+    "JobListResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["jobs"],
+      "properties": {
+        "jobs": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/JobSummary" }
+        }
+      }
+    },
+    "JobStatusResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "jobId",
+        "stage",
+        "attemptId",
+        "sourceCaptureId",
+        "captureSessionId",
+        "state",
+        "lastEventSequence",
+        "message",
+        "updatedAt",
+        "heartbeatAt",
+        "telemetry",
+        "artifacts",
+        "result",
+        "acceptedFiles",
+        "missingFiles"
+      ],
+      "properties": {
+        "jobId": { "$ref": "#/$defs/JobId" },
+        "stage": { "$ref": "#/$defs/JobStage" },
+        "attemptId": { "$ref": "#/$defs/NonBlankString" },
+        "sourceCaptureId": { "$ref": "#/$defs/NonBlankString" },
+        "captureSessionId": { "type": ["string", "null"] },
+        "state": { "$ref": "#/$defs/JobState" },
+        "lastEventSequence": { "type": "integer", "minimum": 0 },
+        "message": { "type": ["string", "null"] },
+        "updatedAt": { "$ref": "#/$defs/Iso8601UtcTimestamp" },
+        "heartbeatAt": {
+          "oneOf": [
+            { "$ref": "#/$defs/Iso8601UtcTimestamp" },
+            { "type": "null" }
+          ]
+        },
+        "telemetry": { "$ref": "#/$defs/JobTelemetry" },
+        "artifacts": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ArtifactMetadata" }
+        },
+        "result": {
+          "oneOf": [{ "$ref": "#/$defs/JobResult" }, { "type": "null" }]
+        },
+        "acceptedFiles": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/FileManifestEntry" }
+        },
+        "missingFiles": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/FileManifestEntry" }
+        }
+      }
+    },
+    "JobEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sequence", "occurredAt", "kind", "stage", "phase"],
+      "properties": {
+        "sequence": { "type": "integer", "minimum": 1 },
+        "occurredAt": { "$ref": "#/$defs/Iso8601UtcTimestamp" },
+        "kind": { "$ref": "#/$defs/EventKind" },
+        "stage": { "$ref": "#/$defs/JobStage" },
+        "phase": { "$ref": "#/$defs/JobPhase" },
+        "subphase": { "type": ["string", "null"] },
+        "detail": { "type": ["string", "null"] },
+        "current": { "type": ["integer", "null"], "minimum": 0 },
+        "total": { "type": ["integer", "null"], "minimum": 0 },
+        "training": {
+          "oneOf": [
+            { "$ref": "#/$defs/TrainingTelemetry" },
+            { "type": "null" }
+          ]
+        },
+        "reconstruction": {
+          "oneOf": [
+            { "$ref": "#/$defs/ReconstructionTelemetry" },
+            { "type": "null" }
+          ]
+        },
+        "eval": {
+          "oneOf": [{ "$ref": "#/$defs/EvalTelemetry" }, { "type": "null" }]
+        },
+        "gpu": {
+          "oneOf": [{ "$ref": "#/$defs/GpuTelemetry" }, { "type": "null" }]
+        },
+        "artifact": {
+          "oneOf": [
+            { "$ref": "#/$defs/ArtifactMetadata" },
+            { "type": "null" }
+          ]
+        },
+        "result": {
+          "oneOf": [{ "$ref": "#/$defs/JobResult" }, { "type": "null" }]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "kind": { "const": "artifact" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "required": ["artifact"],
+            "properties": {
+              "artifact": { "$ref": "#/$defs/ArtifactMetadata" }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "kind": { "const": "eval" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "required": ["eval"],
+            "properties": {
+              "eval": { "$ref": "#/$defs/EvalTelemetry" }
+            }
+          }
+        }
+      ]
+    },
+    "SseHeartbeatEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["jobId", "state", "lastEventSequence", "timestamp"],
+      "properties": {
+        "jobId": { "$ref": "#/$defs/JobId" },
+        "state": { "$ref": "#/$defs/JobState" },
+        "lastEventSequence": { "type": "integer", "minimum": 0 },
+        "timestamp": { "$ref": "#/$defs/Iso8601UtcTimestamp" }
+      }
+    },
+    "ErrorResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["error"],
+      "properties": {
+        "error": { "$ref": "#/$defs/ErrorCode" },
+        "message": { "type": ["string", "null"] },
+        "missingFiles": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/FileManifestEntry" }
+        }
+      }
+    },
+    "KernelArtifactReport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "label", "path"],
+      "description": "Unregistered local artifact produced by Python splat-gpu-kernels inside outputDir; Rust splat-worker hashes and registers it into ArtifactMetadata.",
+      "properties": {
+        "kind": { "$ref": "#/$defs/ArtifactKind" },
+        "label": { "$ref": "#/$defs/NonBlankString" },
+        "path": { "$ref": "#/$defs/RelativePosixPath" },
+        "contentType": { "type": ["string", "null"] },
+        "byteCount": { "type": ["integer", "null"], "minimum": 0 },
+        "sha256": {
+          "oneOf": [{ "$ref": "#/$defs/Sha256Hex" }, { "type": "null" }]
+        },
+        "step": { "type": ["integer", "null"], "minimum": 0 },
+        "cameraName": { "type": ["string", "null"] },
+        "psnr": { "type": ["number", "null"] }
+      }
+    },
+    "RemoteArtifactReport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "label", "remotePath"],
+      "description": "Remote artifact descriptor emitted by Colab VM kernel payloads prior to bridge download.",
+      "properties": {
+        "kind": { "$ref": "#/$defs/ArtifactKind" },
+        "label": { "$ref": "#/$defs/NonBlankString" },
+        "remotePath": { "$ref": "#/$defs/NonBlankString" },
+        "contentType": { "type": ["string", "null"] },
+        "step": { "type": ["integer", "null"], "minimum": 0 },
+        "cameraName": { "type": ["string", "null"] },
+        "psnr": { "type": ["number", "null"] }
+      }
+    },
+    "KernelJobResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "message"],
+      "properties": {
+        "status": { "$ref": "#/$defs/TerminalJobState" },
+        "message": { "type": "string" },
+        "artifacts": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              { "$ref": "#/$defs/ArtifactMetadata" },
+              { "$ref": "#/$defs/KernelArtifactReport" }
+            ]
+          }
+        },
+        "cameraGroups": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": { "$ref": "#/$defs/CameraGroupStats" }
+            },
+            { "type": "null" }
+          ]
+        },
+        "errorCode": { "type": ["string", "null"] }
+      }
+    },
+    "KernelJobInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocolVersion",
+        "jobId",
+        "stage",
+        "inputDir",
+        "outputDir",
+        "submission"
+      ],
+      "description": "Local IPC job specification passed from Rust splat-worker to Python splat-gpu-kernels (stdin JSON or job_input.json).",
+      "properties": {
+        "protocolVersion": { "$ref": "#/$defs/ProtocolVersion" },
+        "jobId": { "$ref": "#/$defs/JobId" },
+        "stage": { "$ref": "#/$defs/JobStage" },
+        "inputDir": { "$ref": "#/$defs/NonBlankString" },
+        "outputDir": { "$ref": "#/$defs/NonBlankString" },
+        "workDir": { "type": ["string", "null"] },
+        "cancelFlagPath": { "type": ["string", "null"] },
+        "gpuDevice": { "type": ["string", "null"] },
+        "submission": { "$ref": "#/$defs/JobSubmission" }
+      }
+    },
+    "KernelNDJSONEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "phase"],
+      "description": "One newline-delimited JSON event emitted by Python splat-gpu-kernels to Rust splat-worker over stdout/NDJSON.",
+      "properties": {
+        "protocolVersion": { "$ref": "#/$defs/ProtocolVersion" },
+        "sequence": { "type": ["integer", "null"], "minimum": 1 },
+        "occurredAt": {
+          "oneOf": [
+            { "$ref": "#/$defs/Iso8601UtcTimestamp" },
+            { "type": "null" }
+          ]
+        },
+        "kind": { "$ref": "#/$defs/EventKind" },
+        "stage": {
+          "oneOf": [{ "$ref": "#/$defs/JobStage" }, { "type": "null" }]
+        },
+        "phase": { "$ref": "#/$defs/JobPhase" },
+        "subphase": { "type": ["string", "null"] },
+        "detail": { "type": ["string", "null"] },
+        "current": { "type": ["integer", "null"], "minimum": 0 },
+        "total": { "type": ["integer", "null"], "minimum": 0 },
+        "training": {
+          "oneOf": [
+            { "$ref": "#/$defs/TrainingTelemetry" },
+            { "type": "null" }
+          ]
+        },
+        "reconstruction": {
+          "oneOf": [
+            { "$ref": "#/$defs/ReconstructionTelemetry" },
+            { "type": "null" }
+          ]
+        },
+        "eval": {
+          "oneOf": [{ "$ref": "#/$defs/EvalTelemetry" }, { "type": "null" }]
+        },
+        "gpu": {
+          "oneOf": [{ "$ref": "#/$defs/GpuTelemetry" }, { "type": "null" }]
+        },
+        "kernelArtifact": {
+          "oneOf": [
+            { "$ref": "#/$defs/KernelArtifactReport" },
+            { "type": "null" }
+          ]
+        },
+        "remoteArtifact": {
+          "oneOf": [
+            { "$ref": "#/$defs/RemoteArtifactReport" },
+            { "type": "null" }
+          ]
+        },
+        "artifact": {
+          "oneOf": [
+            { "$ref": "#/$defs/ArtifactMetadata" },
+            { "type": "null" }
+          ]
+        },
+        "result": {
+          "oneOf": [
+            { "$ref": "#/$defs/KernelJobResult" },
+            { "type": "null" }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "kind": { "const": "artifact" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "anyOf": [
+              {
+                "required": ["kernelArtifact"],
+                "properties": {
+                  "kernelArtifact": { "$ref": "#/$defs/KernelArtifactReport" }
+                }
+              },
+              {
+                "required": ["remoteArtifact"],
+                "properties": {
+                  "remoteArtifact": { "$ref": "#/$defs/RemoteArtifactReport" }
+                }
+              },
+              {
+                "required": ["artifact"],
+                "properties": {
+                  "artifact": { "$ref": "#/$defs/ArtifactMetadata" }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": { "kind": { "const": "eval" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "required": ["eval"],
+            "properties": {
+              "eval": { "$ref": "#/$defs/EvalTelemetry" }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

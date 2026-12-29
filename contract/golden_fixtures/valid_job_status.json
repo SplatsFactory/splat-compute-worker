@@ -1,0 +1,94 @@
+{
+  "jobId": "job-recon-multicam-0001",
+  "stage": "reconstruct",
+  "attemptId": "attempt-multicam-01",
+  "sourceCaptureId": "capture-harbor-rig-01",
+  "captureSessionId": "session-harbor-rig-01",
+  "state": "succeeded",
+  "lastEventSequence": 9,
+  "message": "GLOMAP registered 36/36 images",
+  "updatedAt": "2026-12-29T10:02:15Z",
+  "heartbeatAt": "2026-12-29T10:02:15Z",
+  "telemetry": {
+    "reconstruction": {
+      "solver": "glomap",
+      "stageName": "completed",
+      "registeredImages": 36,
+      "totalImages": 36,
+      "sparsePointCount": 18420,
+      "meanReprojectionError": 0.51,
+      "cameraGroups": [
+        {
+          "group": "cam-01-wide",
+          "totalImages": 18,
+          "registeredImages": 18,
+          "cameraModel": "SIMPLE_RADIAL"
+        },
+        {
+          "group": "cam-02-ultra",
+          "totalImages": 18,
+          "registeredImages": 18,
+          "cameraModel": "OPENCV_FISHEYE"
+        }
+      ]
+    },
+    "gpu": {
+      "providerName": "Linux CUDA",
+      "deviceName": "NVIDIA L4",
+      "utilizationPercent": 91.0,
+      "vramUsedBytes": 3221225472,
+      "vramTotalBytes": 24152899584
+    }
+  },
+  "artifacts": [
+    {
+      "id": "reconstruction-bundle-001",
+      "kind": "reconstruction-bundle",
+      "label": "reconstruction-bundle.tar",
+      "relativePath": "reconstruction-bundle.tar",
+      "byteCount": 262144,
+      "sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+      "contentType": "application/x-tar",
+      "createdAt": "2026-12-29T10:02:14Z"
+    }
+  ],
+  "result": {
+    "status": "succeeded",
+    "message": "GLOMAP registered 36/36 images",
+    "artifacts": [
+      {
+        "id": "reconstruction-bundle-001",
+        "kind": "reconstruction-bundle",
+        "label": "reconstruction-bundle.tar",
+        "relativePath": "reconstruction-bundle.tar",
+        "byteCount": 262144,
+        "sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+        "contentType": "application/x-tar",
+        "createdAt": "2026-12-29T10:02:14Z"
+      }
+    ],
+    "cameraGroups": [
+      {
+        "group": "cam-01-wide",
+        "totalImages": 18,
+        "registeredImages": 18,
+        "cameraModel": "SIMPLE_RADIAL"
+      },
+      {
+        "group": "cam-02-ultra",
+        "totalImages": 18,
+        "registeredImages": 18,
+        "cameraModel": "OPENCV_FISHEYE"
+      }
+    ]
+  },
+  "acceptedFiles": [
+    {
+      "role": "capture",
+      "relativePath": "cam-01-wide/frame_0001.jpg",
+      "byteCount": 512000,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  ],
+  "missingFiles": []
+}

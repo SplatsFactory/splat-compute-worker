@@ -1,0 +1,44 @@
+{
+  "protocolVersion": 1,
+  "jobId": "job-train-gsplat-0001",
+  "stage": "train",
+  "inputDir": "/var/lib/splat-worker/jobs/job-train-gsplat-0001/inputs",
+  "outputDir": "/var/lib/splat-worker/jobs/job-train-gsplat-0001/artifacts",
+  "workDir": "/var/lib/splat-worker/jobs/job-train-gsplat-0001/work",
+  "cancelFlagPath": "/var/lib/splat-worker/jobs/job-train-gsplat-0001/CANCEL",
+  "gpuDevice": "cuda:0",
+  "submission": {
+    "jobId": "job-train-gsplat-0001",
+    "stage": "train",
+    "attemptId": "attempt-train-01",
+    "sourceCaptureId": "capture-courtyard-01",
+    "componentId": "comp-main",
+    "captureSessionId": "session-courtyard-01",
+    "runsProductLoop": true,
+    "reuseCachedCapture": true,
+    "trainingConfig": {
+      "trainer": "gsplat",
+      "iterations": 15000,
+      "maxSplats": 3000000,
+      "maxResolution": 2160,
+      "previewIntervalSteps": 1000,
+      "previewMaxSplats": 100000,
+      "previewRenderIntervalSteps": 500,
+      "scenePrep": null
+    },
+    "files": [
+      {
+        "role": "capture",
+        "relativePath": "selected_00001.jpg",
+        "byteCount": 412890,
+        "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      {
+        "role": "reconstruction",
+        "relativePath": "reconstruction-bundle.tar",
+        "byteCount": 262144,
+        "sha256": "3333333333333333333333333333333333333333333333333333333333333333"
+      }
+    ]
+  }
+}

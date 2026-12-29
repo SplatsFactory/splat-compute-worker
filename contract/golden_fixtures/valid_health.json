@@ -1,0 +1,36 @@
+{
+  "ok": true,
+  "protocolVersion": 1,
+  "workerId": "worker-l4-0001",
+  "provider": "linux-cuda",
+  "gpu": {
+    "deviceName": "NVIDIA L4",
+    "vramTotalBytes": 24152899584,
+    "driverVersion": "580.82.07"
+  },
+  "capabilities": {
+    "reconstruct": true,
+    "glomap": true,
+    "train": true,
+    "refine": ["difix_ref"],
+    "previewSplat": true,
+    "previewRenders": true,
+    "resumableUpload": true,
+    "rangeDownload": true,
+    "sseEvents": true
+  },
+  "refineModels": [
+    {
+      "id": "difix_ref",
+      "modes": [
+        "repair_artifacts",
+        "water_reflective",
+        "fill_angles",
+        "sky_outpaint"
+      ],
+      "license": "non-commercial",
+      "requiresReferenceFrames": true,
+      "requiresReconstruction": true
+    }
+  ]
+}

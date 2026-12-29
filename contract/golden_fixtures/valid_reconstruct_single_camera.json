@@ -1,0 +1,41 @@
+{
+  "jobId": "job-recon-single-0001",
+  "stage": "reconstruct",
+  "attemptId": "attempt-single-01",
+  "sourceCaptureId": "capture-courtyard-01",
+  "componentId": null,
+  "captureSessionId": "session-courtyard-01",
+  "runsProductLoop": false,
+  "reuseCachedCapture": true,
+  "reconstructionConfig": {
+    "solver": "glomap",
+    "matcher": "exhaustive",
+    "cameraModel": "SIMPLE_RADIAL",
+    "singleCamera": true,
+    "useGpu": true
+  },
+  "trainingConfig": {
+    "trainer": "gsplat",
+    "iterations": 10000,
+    "maxSplats": 3000000,
+    "maxResolution": 2160,
+    "previewIntervalSteps": 1000,
+    "previewMaxSplats": 100000,
+    "previewRenderIntervalSteps": 500,
+    "scenePrep": null
+  },
+  "files": [
+    {
+      "role": "capture",
+      "relativePath": "selected_00001.jpg",
+      "byteCount": 412890,
+      "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+    },
+    {
+      "role": "capture",
+      "relativePath": "selected_00002.jpg",
+      "byteCount": 418204,
+      "sha256": "2222222222222222222222222222222222222222222222222222222222222222"
+    }
+  ]
+}

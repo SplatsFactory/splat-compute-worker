@@ -1,0 +1,78 @@
+[
+  {
+    "protocolVersion": 1,
+    "occurredAt": "2026-12-29T10:00:00Z",
+    "kind": "started",
+    "stage": "train",
+    "phase": "training",
+    "detail": "Kernel process started on cuda:0"
+  },
+  {
+    "protocolVersion": 1,
+    "occurredAt": "2026-12-29T10:00:30Z",
+    "kind": "progress",
+    "stage": "train",
+    "phase": "training",
+    "subphase": "gsplat",
+    "detail": "Step 1000 / 15000 · loss 0.0912",
+    "current": 1000,
+    "total": 15000,
+    "training": {
+      "backendName": "gsplat-cuda",
+      "deviceName": "NVIDIA L4",
+      "currentStep": 1000,
+      "totalSteps": 15000,
+      "activeSplatCount": 380000,
+      "maxSplatCount": 3000000,
+      "stepsPerSecond": 51.0,
+      "elapsedSeconds": 19.6,
+      "loss": 0.0912,
+      "psnr": 22.8
+    },
+    "gpu": {
+      "providerName": "Linux CUDA",
+      "deviceName": "NVIDIA L4",
+      "utilizationPercent": 97.5,
+      "vramUsedBytes": 5905580032,
+      "vramTotalBytes": 24152899584
+    }
+  },
+  {
+    "protocolVersion": 1,
+    "occurredAt": "2026-12-29T10:00:31Z",
+    "kind": "artifact",
+    "stage": "train",
+    "phase": "training",
+    "detail": "Preview splat written to outputDir",
+    "kernelArtifact": {
+      "kind": "preview-splat",
+      "label": "preview_step_001000.ply",
+      "path": "preview_step_001000.ply",
+      "contentType": "application/octet-stream",
+      "step": 1000,
+      "psnr": 22.8
+    }
+  },
+  {
+    "protocolVersion": 1,
+    "occurredAt": "2026-12-29T10:05:00Z",
+    "kind": "finished",
+    "stage": "train",
+    "phase": "completed",
+    "detail": "Training complete",
+    "result": {
+      "status": "succeeded",
+      "message": "Trained 15000 steps",
+      "artifacts": [
+        {
+          "kind": "splat-ply",
+          "label": "splat_final_15000.ply",
+          "path": "splat_final_15000.ply",
+          "contentType": "application/octet-stream",
+          "step": 15000,
+          "psnr": 27.9
+        }
+      ]
+    }
+  }
+]
