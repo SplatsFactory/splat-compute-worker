@@ -10,8 +10,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import sys
 import tarfile
+import threading
 import time
 import traceback
 from pathlib import Path
@@ -74,6 +76,83 @@ def _default_write_sparse_snapshot(path: Path, pts: Any, max_points: int = 120_0
         for r in pts
     ]
     write_sparse_points_as_splat_ply(path, rows, max_points=max_points)
+
+
+MATCHING_HEARTBEAT_INTERVAL_SECONDS = 25.0
+
+
+def _read_colmap_match_count(db_path: Path) -> int | None:
+    """Read-only snapshot of COLMAP `database.db` `matches` row count, or None if unavailable."""
+    if not db_path.is_file():
+        return None
+    conn: sqlite3.Connection | None = None
+    try:
+        uri = f"{db_path.resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=0.5)
+        row = conn.execute("SELECT COUNT(*) FROM matches").fetchone()
+        return int(row[0]) if row is not None and row[0] is not None else None
+    except Exception:
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def start_matching_heartbeat(
+    *,
+    db_path: Path,
+    solver: str,
+    matcher: str,
+    total_images: int,
+    emit_fn: Callable[[dict[str, Any]], Any],
+    query_gpu_fn: Callable[[], dict[str, Any]] = query_nvidia_gpu,
+    interval_seconds: float = MATCHING_HEARTBEAT_INTERVAL_SECONDS,
+) -> tuple[threading.Event, threading.Thread]:
+    """Start a daemon thread emitting periodic COLMAP matching progress events until stopped."""
+    stop_ev = threading.Event()
+    t_start = time.monotonic()
+
+    def _loop() -> None:
+        while not stop_ev.wait(timeout=interval_seconds):
+            elapsed = time.monotonic() - t_start
+            match_count = _read_colmap_match_count(db_path)
+            if match_count is not None:
+                detail = (
+                    f"Running {matcher} GPU matching ({match_count} matched pairs, {elapsed:.0f}s elapsed)"
+                )
+            else:
+                detail = f"Running {matcher} GPU matching ({elapsed:.0f}s elapsed)"
+            try:
+                gpu_info = query_gpu_fn()
+            except Exception:
+                gpu_info = {}
+            try:
+                emit_fn(
+                    {
+                        "kind": "progress",
+                        "phase": "reconstructing",
+                        "subphase": f"match:{matcher}",
+                        "detail": detail,
+                        "current": 1,
+                        "total": 3,
+                        "reconstruction": {
+                            "solver": solver,
+                            "stageName": "matching",
+                            "registeredImages": 0,
+                            "totalImages": total_images,
+                        },
+                        "gpu": gpu_info,
+                    }
+                )
+            except Exception:
+                pass
+
+    thread = threading.Thread(target=_loop, name="colmap-match-heartbeat", daemon=True)
+    thread.start()
+    return stop_ev, thread
 
 
 def run_reconstruct_job(
@@ -157,21 +236,33 @@ def run_reconstruct_job(
             "gpu": query_gpu_fn(),
         }
     )
-    if matcher == "pairs":
-        assert pairs_path is not None
-        run_custom_pairs_matching(
-            pycolmap,
-            db_path,
-            pairs_path,
-            use_gpu=bool(cfg.get("useGpu", True)),
-            device=device,
-        )
-    elif matcher == "sequential":
-        pycolmap.match_sequential(str(db_path), device=device)
-    else:
-        run_two_stage_exhaustive_matching(
-            pycolmap, db_path, use_gpu=bool(cfg.get("useGpu", True)), device=device
-        )
+    stop_heartbeat, heartbeat_thread = start_matching_heartbeat(
+        db_path=db_path,
+        solver=solver,
+        matcher=matcher,
+        total_images=total_images,
+        emit_fn=emit_fn,
+        query_gpu_fn=query_gpu_fn,
+    )
+    try:
+        if matcher == "pairs":
+            assert pairs_path is not None
+            run_custom_pairs_matching(
+                pycolmap,
+                db_path,
+                pairs_path,
+                use_gpu=bool(cfg.get("useGpu", True)),
+                device=device,
+            )
+        elif matcher == "sequential":
+            pycolmap.match_sequential(str(db_path), device=device)
+        else:
+            run_two_stage_exhaustive_matching(
+                pycolmap, db_path, use_gpu=bool(cfg.get("useGpu", True)), device=device
+            )
+    finally:
+        stop_heartbeat.set()
+        heartbeat_thread.join(timeout=2.0)
 
     emit_fn(
         {
@@ -295,6 +386,7 @@ def run_train_job(
     preview_max_splats = int(cfg.get("previewMaxSplats", 100_000))
     render_interval = max(100, int(cfg.get("previewRenderIntervalSteps", 500)))
     max_res = int(cfg.get("maxResolution", 0) or 0)
+    render_mode = str(cfg.get("renderMode") or "default").lower()
 
     sparse_dir = locate_sparse_model(inputs_dir / "reconstruction")
 
@@ -370,6 +462,7 @@ def run_train_job(
         preview_max_splats=preview_max_splats,
         render_interval=render_interval,
         max_resolution=max_res,
+        render_mode=render_mode,
         on_undistort_progress=lambda detail: emit_fn(
             {"kind": "progress", "phase": "training", "subphase": "undistort", "detail": detail}
         ),

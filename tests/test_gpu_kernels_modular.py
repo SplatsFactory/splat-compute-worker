@@ -5,8 +5,12 @@ from __future__ import annotations
 import ast
 import io
 import json
+import math
+import sqlite3
 import struct
+import sys
 import threading
+import types
 from pathlib import Path
 from typing import Any
 
@@ -307,3 +311,591 @@ def test_compatibility_shims_reexport_splat_gpu_kernels():
     assert cuda_train is gsplat_trainer
     assert remote_payload.PREBUILT_GSPLAT_WHEELS == wheels.PREBUILT_GSPLAT_WHEELS
     assert remote_payload.COLAB_SUPPORTED_REFINE_MODELS == colab_bootstrap.COLAB_SUPPORTED_REFINE_MODELS
+
+
+def test_compute_knn_initial_scales_ckdtree_fallback_and_edge_cases(monkeypatch):
+    pts = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 2.0, 0.0],
+        [0.0, 0.0, 3.0],
+    ]
+    # Expected for point 0: 3 nearest neighbors at distances 1, 2, 3 -> dist2_avg = (1 + 4 + 9)/3
+    expected_pt0 = math.log(math.sqrt((1.0 + 4.0 + 9.0) / 3.0) * 0.1)
+
+    # 1. Pure fallback path (scipy blocked)
+    monkeypatch.setitem(sys.modules, "scipy", None)
+    monkeypatch.setitem(sys.modules, "scipy.spatial", None)
+    fallback_scales = gsplat_trainer.compute_knn_initial_scales(pts, init_scale=0.1, k=3)
+    assert len(fallback_scales) == 4
+    assert all(len(row) == 3 for row in fallback_scales)
+    assert math.isclose(fallback_scales[0][0], expected_pt0, rel_tol=1e-6)
+    assert fallback_scales[0][0] == fallback_scales[0][1] == fallback_scales[0][2]
+
+    # Verify linear scaling with init_scale in exp-space.
+    scaled_2x = gsplat_trainer.compute_knn_initial_scales(pts, init_scale=0.2, k=3)
+    assert math.isclose(math.exp(scaled_2x[0][0]), 2.0 * math.exp(fallback_scales[0][0]), rel_tol=1e-5)
+
+    # 2. cKDTree path (mocked scipy.spatial.cKDTree) produces identical results.
+    ckdtree_calls: list[tuple[int, int]] = []
+
+    class _FakeKDTree:
+        def __init__(self, data: Any):
+            self._pts = [(float(p[0]), float(p[1]), float(p[2])) for p in data]
+
+        def query(self, data: Any, k: int) -> tuple[list[list[float]], list[list[int]]]:
+            ckdtree_calls.append((len(self._pts), k))
+            all_dists: list[list[float]] = []
+            all_idx: list[list[int]] = []
+            for p in data:
+                px, py, pz = float(p[0]), float(p[1]), float(p[2])
+                pairs = sorted(
+                    (
+                        math.sqrt((px - qx) ** 2 + (py - qy) ** 2 + (pz - qz) ** 2),
+                        j,
+                    )
+                    for j, (qx, qy, qz) in enumerate(self._pts)
+                )[:k]
+                all_dists.append([d for d, _ in pairs])
+                all_idx.append([j for _, j in pairs])
+            return all_dists, all_idx
+
+    fake_scipy = types.ModuleType("scipy")
+    fake_spatial = types.ModuleType("scipy.spatial")
+    fake_spatial.cKDTree = _FakeKDTree
+    fake_scipy.spatial = fake_spatial
+    monkeypatch.setitem(sys.modules, "scipy", fake_scipy)
+    monkeypatch.setitem(sys.modules, "scipy.spatial", fake_spatial)
+
+    tree_scales = gsplat_trainer.compute_knn_initial_scales(pts, init_scale=0.1, k=3)
+    assert ckdtree_calls == [(4, 4)]
+    for row_a, row_b in zip(tree_scales, fallback_scales):
+        for a, b in zip(row_a, row_b):
+            assert math.isclose(a, b, rel_tol=1e-6)
+
+    # 3. Edge cases: n_pts == 1, n_pts == 0, duplicate points clamped to 1e-6.
+    single = gsplat_trainer.compute_knn_initial_scales([[1.0, 2.0, 3.0]], init_scale=0.1, k=3)
+    assert len(single) == 1 and len(single[0]) == 3
+    assert math.isclose(single[0][0], math.log(0.1), rel_tol=1e-6)
+
+    empty = gsplat_trainer.compute_knn_initial_scales([], init_scale=0.1, k=3)
+    assert len(empty) == 0
+
+    dups = gsplat_trainer.compute_knn_initial_scales([[1.0, 1.0, 1.0], [1.0, 1.0, 1.0]], init_scale=0.1, k=3)
+    assert len(dups) == 2
+    assert math.isclose(dups[0][0], math.log(1e-6), rel_tol=1e-6)
+
+
+def _install_mcmc_training_mocks(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    frame_names: list[str],
+) -> dict[str, Any]:
+    """Install lightweight numeric mocks to verify MCMC LR decay, reg losses, shuffling, packed & mip."""
+    trace: dict[str, Any] = {
+        "strategy_kwargs": [],
+        "post_backward_lrs": [],
+        "raster_calls": [],
+        "step_order": [],
+        "losses": [],
+        "frame_sequence": [],
+        "init_scales": None,
+        "scheduler_gamma": None,
+    }
+
+    class _NumArray:
+        def __init__(self, data: Any):
+            self._data = data
+            if isinstance(data, list):
+                rows = len(data)
+                cols = len(data[0]) if rows and isinstance(data[0], list) else 0
+                self.shape = (rows, cols) if cols else (rows,)
+            else:
+                self.shape = ()
+
+        def __mul__(self, other: float) -> _NumArray:
+            if isinstance(self._data, list) and self._data and isinstance(self._data[0], list):
+                return _NumArray([[float(v) * other for v in row] for row in self._data])
+            return _NumArray(self._data)
+
+        def __sub__(self, other: float) -> _NumArray:
+            return _NumArray(self._data)
+
+        def __truediv__(self, other: float) -> _NumArray:
+            return _NumArray(self._data)
+
+    class _ScalarTensor:
+        def __init__(self, val: float = 0.0, shape: tuple[int, ...] = (1,), data: Any = None):
+            self.val = float(val)
+            self.shape = shape
+            self.data = data if data is not None else val
+
+        def to(self, *args: Any, **kwargs: Any) -> _ScalarTensor:
+            return self
+
+        def float(self) -> _ScalarTensor:
+            return self
+
+        def detach(self) -> _ScalarTensor:
+            return self
+
+        def cpu(self) -> _ScalarTensor:
+            return self
+
+        def numpy(self) -> Any:
+            return self.data
+
+        def clone(self) -> _ScalarTensor:
+            return _ScalarTensor(self.val, self.shape, self.data)
+
+        def unsqueeze(self, dim: int) -> _ScalarTensor:
+            return self
+
+        def repeat(self, *args: int) -> _ScalarTensor:
+            return _ScalarTensor(self.val, (args[0], 4), self.data)
+
+        def clamp(self, lo: float = 0.0, hi: float = 1.0) -> _ScalarTensor:
+            return self
+
+        def permute(self, *args: int) -> _ScalarTensor:
+            return self
+
+        def mean(self, dim: int | None = None) -> _ScalarTensor:
+            return _ScalarTensor(self.val, ())
+
+        def median(self) -> _ScalarTensor:
+            return _ScalarTensor(1.0, ())
+
+        def max(self) -> _ScalarTensor:
+            return _ScalarTensor(2.0, ())
+
+        def norm(self, dim: int = -1) -> _ScalarTensor:
+            return _ScalarTensor(1.0, (1,))
+
+        def backward(self) -> None:
+            trace["losses"].append(self.val)
+
+        def __float__(self) -> float:
+            return self.val
+
+        def __getitem__(self, idx: Any) -> _ScalarTensor:
+            return self
+
+        def __setitem__(self, idx: Any, value: Any) -> None:
+            return None
+
+        def __add__(self, other: Any) -> _ScalarTensor:
+            ov = other.val if isinstance(other, _ScalarTensor) else float(other)
+            return _ScalarTensor(self.val + ov, self.shape)
+
+        def __radd__(self, other: Any) -> _ScalarTensor:
+            return self.__add__(other)
+
+        def __sub__(self, other: Any) -> _ScalarTensor:
+            ov = other.val if isinstance(other, _ScalarTensor) else float(other)
+            return _ScalarTensor(self.val - ov, self.shape)
+
+        def __rsub__(self, other: Any) -> _ScalarTensor:
+            ov = other.val if isinstance(other, _ScalarTensor) else float(other)
+            return _ScalarTensor(ov - self.val, self.shape)
+
+        def __mul__(self, other: Any) -> _ScalarTensor:
+            ov = other.val if isinstance(other, _ScalarTensor) else float(other)
+            return _ScalarTensor(self.val * ov, self.shape)
+
+        def __rmul__(self, other: Any) -> _ScalarTensor:
+            return self.__mul__(other)
+
+        def __truediv__(self, other: Any) -> _ScalarTensor:
+            ov = other.val if isinstance(other, _ScalarTensor) else float(other)
+            return _ScalarTensor(self.val / ov, self.shape)
+
+        def __pow__(self, other: Any) -> _ScalarTensor:
+            return _ScalarTensor(0.01, self.shape)
+
+        def __neg__(self) -> _ScalarTensor:
+            return _ScalarTensor(-self.val, self.shape)
+
+        def __matmul__(self, other: Any) -> _ScalarTensor:
+            return _ScalarTensor(0.0, (3,))
+
+        @property
+        def T(self) -> _ScalarTensor:
+            return self
+
+    fake_np = types.ModuleType("numpy")
+    fake_np.uint8 = "uint8"
+    fake_np.float32 = "float32"
+    fake_np.array = lambda data, dtype=None: _NumArray(data if isinstance(data, list) else [])
+    monkeypatch.setitem(sys.modules, "numpy", fake_np)
+
+    def _from_numpy(arr: Any) -> _ScalarTensor:
+        if isinstance(arr, _NumArray) and isinstance(arr._data, list) and arr._data:
+            first = arr._data[0]
+            if isinstance(first, list) and len(first) == 3:
+                mean_val = sum(float(v) for row in arr._data for v in row) / (len(arr._data) * 3)
+                return _ScalarTensor(mean_val, arr.shape, arr._data)
+        return _ScalarTensor(0.0, getattr(arr, "shape", (1,)), getattr(arr, "_data", arr))
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.float32 = "float32"
+    fake_torch.uint8 = "uint8"
+    fake_torch.tensor = lambda data, dtype=None, device="cpu": _ScalarTensor(1.0, (1, 4), data)
+    fake_torch.from_numpy = _from_numpy
+    fake_torch.eye = lambda n, dtype=None, device="cpu": _ScalarTensor(1.0, (n, n))
+    fake_torch.full = lambda shape, val, device="cpu": _ScalarTensor(float(val), tuple(shape))
+    fake_torch.zeros = lambda shape, device="cpu": _ScalarTensor(0.0, tuple(shape))
+    fake_torch.stack = lambda seq: _ScalarTensor(1.0, (len(seq), 3))
+    fake_torch.cat = lambda seq, dim=-1: seq[0]
+    fake_torch.exp = lambda t: _ScalarTensor(math.exp(t.val), t.shape)
+    fake_torch.sigmoid = lambda t: _ScalarTensor(1.0 / (1.0 + math.exp(-t.val)), t.shape)
+    fake_torch.abs = lambda t: _ScalarTensor(abs(t.val), t.shape)
+
+    class _Param(_ScalarTensor):
+        def __init__(self, t: _ScalarTensor):
+            super().__init__(t.val, t.shape, t.data)
+
+    class _ParamDict(dict):
+        def __init__(self, mapping: dict[str, Any]):
+            super().__init__(mapping)
+            trace["init_scales"] = mapping["scales"].data
+
+    class _Adam:
+        def __init__(self, params: list[Any], lr: float = 1e-3):
+            self.param_groups = [{"lr": lr}]
+
+        def step(self) -> None:
+            trace["step_order"].append("opt")
+
+        def zero_grad(self, set_to_none: bool = True) -> None:
+            return None
+
+    class _ExponentialLR:
+        def __init__(self, optimizer: _Adam, gamma: float):
+            self.optimizer = optimizer
+            self.gamma = gamma
+            trace["scheduler_gamma"] = gamma
+            self._last_lr = [g["lr"] for g in optimizer.param_groups]
+
+        def step(self) -> None:
+            trace["step_order"].append("sched")
+            for g in self.optimizer.param_groups:
+                g["lr"] *= self.gamma
+            self._last_lr = [g["lr"] for g in self.optimizer.param_groups]
+
+        def get_last_lr(self) -> list[float]:
+            return list(self._last_lr)
+
+    fake_nn = types.ModuleType("torch.nn")
+    fake_nn.Parameter = _Param
+    fake_nn.ParameterDict = _ParamDict
+    fake_F = types.ModuleType("torch.nn.functional")
+    fake_F.normalize = lambda t, dim=-1: t
+    fake_F.l1_loss = lambda a, b: _ScalarTensor(0.25, ())
+    fake_optim = types.ModuleType("torch.optim")
+    fake_optim.Adam = _Adam
+    fake_sched = types.ModuleType("torch.optim.lr_scheduler")
+    fake_sched.ExponentialLR = _ExponentialLR
+    fake_optim.lr_scheduler = fake_sched
+    fake_torch.nn = fake_nn
+    fake_torch.optim = fake_optim
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "torch.nn", fake_nn)
+    monkeypatch.setitem(sys.modules, "torch.nn.functional", fake_F)
+    monkeypatch.setitem(sys.modules, "torch.optim", fake_optim)
+    monkeypatch.setitem(sys.modules, "torch.optim.lr_scheduler", fake_sched)
+
+    class _FakeImg:
+        def __init__(self, path: Path):
+            self.path = path
+            self.size = (64, 64)
+            self.width, self.height = (64, 64)
+
+        def __enter__(self) -> _FakeImg:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def convert(self, mode: str) -> _FakeImg:
+            trace["frame_sequence"].append(self.path.name)
+            return self
+
+        def resize(self, new_size: tuple[int, int], resample: Any = None) -> _FakeImg:
+            return self
+
+        def thumbnail(self, max_size: tuple[int, int]) -> None:
+            return None
+
+        def save(self, out_path: Path, quality: int = 85) -> None:
+            Path(out_path).write_bytes(b"jpg")
+
+    fake_pil = types.ModuleType("PIL")
+    fake_pil.Image = types.SimpleNamespace(
+        BILINEAR=2,
+        open=lambda p: _FakeImg(Path(p)),
+        fromarray=lambda arr: _FakeImg(Path("out.jpg")),
+    )
+    monkeypatch.setitem(sys.modules, "PIL", fake_pil)
+    monkeypatch.setitem(sys.modules, "PIL.Image", fake_pil.Image)
+
+    class _Pose:
+        rotation = types.SimpleNamespace(matrix=lambda: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        translation = [0.0, 0.0, 1.0]
+
+    class _Cam:
+        model = "PINHOLE"
+        params = [50.0, 50.0, 32.0, 32.0]
+
+    class _RecImg:
+        def __init__(self, name: str):
+            self.name = name
+            self.camera_id = 1
+
+        def cam_from_world(self) -> _Pose:
+            return _Pose()
+
+    class _Pt:
+        def __init__(self, xyz: list[float]):
+            self.xyz = xyz
+            self.color = [128, 128, 128]
+
+    pts_list = [
+        _Pt([0.0, 0.0, 0.0]),
+        _Pt([1.0, 0.0, 0.0]),
+        _Pt([0.0, 1.0, 0.0]),
+        _Pt([0.0, 0.0, 1.0]),
+    ]
+
+    class _Rec:
+        def __init__(self, _path: str):
+            self.cameras = {1: _Cam()}
+            self.images = {i + 1: _RecImg(nm) for i, nm in enumerate(frame_names)}
+            self.points3D = {i + 1: pt for i, pt in enumerate(pts_list)}
+
+        def num_points3D(self) -> int:
+            return len(self.points3D)
+
+    fake_pycolmap = types.ModuleType("pycolmap")
+    fake_pycolmap.Reconstruction = _Rec
+    monkeypatch.setitem(sys.modules, "pycolmap", fake_pycolmap)
+
+    class _Strategy:
+        def __init__(self, **kwargs: Any):
+            trace["strategy_kwargs"].append(kwargs)
+
+        def initialize_state(self) -> dict[str, Any]:
+            return {}
+
+        def step_pre_backward(self, *args: Any, **kwargs: Any) -> None:
+            return None
+
+        def step_post_backward(self, *args: Any, lr: float, **kwargs: Any) -> None:
+            trace["post_backward_lrs"].append(lr)
+
+    def _rasterization(**kwargs: Any) -> tuple[_ScalarTensor, _ScalarTensor, dict[str, Any]]:
+        trace["raster_calls"].append(
+            {
+                "packed": kwargs.get("packed"),
+                "rasterize_mode": kwargs.get("rasterize_mode"),
+            }
+        )
+        return _ScalarTensor(0.5, (1, kwargs["height"], kwargs["width"], 3)), _ScalarTensor(1.0), {}
+
+    def _export_splats(*args: Any, save_to: str, **kwargs: Any) -> None:
+        Path(save_to).write_bytes(b"ply")
+
+    fake_gsplat = types.ModuleType("gsplat")
+    fake_gsplat.MCMCStrategy = _Strategy
+    fake_gsplat.rasterization = _rasterization
+    fake_gsplat.export_splats = _export_splats
+    monkeypatch.setitem(sys.modules, "gsplat", fake_gsplat)
+
+    fake_msssim = types.ModuleType("pytorch_msssim")
+    fake_msssim.ssim = lambda a, b, data_range=1.0: _ScalarTensor(0.9, ())
+    monkeypatch.setitem(sys.modules, "pytorch_msssim", fake_msssim)
+
+    return trace
+
+
+def test_run_gsplat_training_mcmc_lr_decay_reg_shuffle_packed_and_mip(tmp_path: Path, monkeypatch):
+    names = [f"view_{i:02d}.jpg" for i in range(8)]
+    cap = tmp_path / "capture"
+    sp = tmp_path / "sparse"
+    cap.mkdir()
+    sp.mkdir()
+    (sp / "cameras.bin").write_bytes(b"cam")
+    for nm in names:
+        (cap / nm).write_bytes(b"img")
+
+    # Block scipy so pure fallback runs deterministically.
+    monkeypatch.setitem(sys.modules, "scipy", None)
+    monkeypatch.setitem(sys.modules, "scipy.spatial", None)
+    trace = _install_mcmc_training_mocks(monkeypatch, frame_names=names)
+
+    iters = 16  # 2 full epochs of 8 frames
+    outcome = gsplat_trainer.run_gsplat_training(
+        sparse_dir=sp,
+        images_dir=cap,
+        undistort_dir=tmp_path / "undist",
+        output_dir=tmp_path / "out_mip",
+        final_ply_name="final.ply",
+        iterations=iters,
+        max_splats=5000,
+        preview_interval=100,
+        preview_max_splats=1000,
+        render_interval=100,
+        render_mode="mip",
+        device="cpu",
+    )
+    assert outcome["cancelled"] is False
+
+    # 1. ExponentialLR decays means LR to 1% of initial over `iters` steps.
+    assert math.isclose(trace["scheduler_gamma"], 0.01 ** (1.0 / iters), rel_tol=1e-9)
+    assert len(trace["post_backward_lrs"]) == iters
+    # Initial lr = 1.6e-4 * scene_scale; after 1 step it is initial * gamma; after `iters` steps it is initial * 0.01.
+    initial_lr = trace["post_backward_lrs"][0] / trace["scheduler_gamma"]
+    assert math.isclose(trace["post_backward_lrs"][-1], initial_lr * 0.01, rel_tol=1e-6)
+    assert trace["post_backward_lrs"][-1] < trace["post_backward_lrs"][0]
+
+    # 2. Loss includes opacity_reg (0.01 * sigmoid(0)=0.5) + scale_reg (0.01 * exp(init_scale)).
+    expected_l1_ssim = 0.8 * 0.25 + 0.2 * (1.0 - 0.9)  # 0.22
+    expected_opa_reg = 0.01 * 0.5  # 0.005
+    init_scale_mean = sum(v for row in trace["init_scales"] for v in row) / (len(trace["init_scales"]) * 3)
+    expected_scale_reg = 0.01 * math.exp(init_scale_mean)
+    expected_total_loss = expected_l1_ssim + expected_opa_reg + expected_scale_reg
+    assert len(trace["losses"]) == iters
+    assert math.isclose(trace["losses"][0], expected_total_loss, rel_tol=1e-6)
+    assert trace["losses"][0] > expected_l1_ssim
+
+    # 3. Frame sampling is shuffled per epoch (not strictly sequential), visiting every frame once per epoch.
+    epoch0 = trace["frame_sequence"][:8]
+    epoch1 = trace["frame_sequence"][8:16]
+    assert sorted(epoch0) == names
+    assert sorted(epoch1) == names
+    assert epoch0 != names
+    assert epoch0 != epoch1
+
+    # 4. packed=True and rasterize_mode="antialiased" for render_mode="mip", and means_scheduler steps right after means opt.
+    assert all(rc["packed"] is True for rc in trace["raster_calls"])
+    assert all(rc["rasterize_mode"] == "antialiased" for rc in trace["raster_calls"])
+    # Each iteration steps 6 optimizers ("means" first, followed immediately by "sched", then 5 other opts).
+    assert trace["step_order"][:7] == ["opt", "sched", "opt", "opt", "opt", "opt", "opt"]
+
+    # 5. Default render_mode uses rasterize_mode="classic" with packed=True.
+    trace_default = _install_mcmc_training_mocks(monkeypatch, frame_names=names)
+    gsplat_trainer.run_gsplat_training(
+        sparse_dir=sp,
+        images_dir=cap,
+        undistort_dir=tmp_path / "undist",
+        output_dir=tmp_path / "out_default",
+        final_ply_name="final.ply",
+        iterations=2,
+        max_splats=5000,
+        preview_interval=100,
+        preview_max_splats=1000,
+        render_interval=100,
+        device="cpu",
+    )
+    assert len(trace_default["raster_calls"]) == 2
+    assert all(rc["packed"] is True and rc["rasterize_mode"] == "classic" for rc in trace_default["raster_calls"])
+
+    # 6. refine_stop_iter leaves a refinement tail for long runs (>600 steps).
+    cancel_ev = threading.Event()
+    cancel_ev.set()
+    for test_iters, expected_stop in ((10_000, 8_300), (20_000, 16_600), (30_000, 24_900), (40_000, 25_000)):
+        trace_tail = _install_mcmc_training_mocks(monkeypatch, frame_names=names)
+        gsplat_trainer.run_gsplat_training(
+            sparse_dir=sp,
+            images_dir=cap,
+            undistort_dir=tmp_path / "undist",
+            output_dir=tmp_path / f"out_{test_iters}",
+            final_ply_name="final.ply",
+            iterations=test_iters,
+            max_splats=5000,
+            preview_interval=100,
+            preview_max_splats=1000,
+            render_interval=100,
+            device="cpu",
+            cancel_ev=cancel_ev,
+        )
+        assert trace_tail["strategy_kwargs"][-1]["refine_stop_iter"] == expected_stop
+        assert trace_tail["strategy_kwargs"][-1]["refine_stop_iter"] < test_iters
+
+    # Check cli.run_train_job forwards renderMode="mip" to run_gsplat_training.
+    forwarded: list[str] = []
+
+    def _capture_train(**kwargs: Any) -> dict[str, Any]:
+        forwarded.append(kwargs["render_mode"])
+        out_ply = kwargs["output_dir"] / kwargs["final_ply_name"]
+        out_ply.write_bytes(b"ply")
+        return {"cancelled": False, "iterations": 1, "splatCount": 1, "finalPly": out_ply, "frameCount": 1}
+
+    monkeypatch.setattr(kernels_cli, "run_gsplat_training", _capture_train)
+    inputs_dir = tmp_path / "job_in"
+    (inputs_dir / "reconstruction" / "sparse" / "0").mkdir(parents=True)
+    (inputs_dir / "reconstruction" / "sparse" / "0" / "cameras.bin").write_bytes(b"cam")
+    kernels_cli.run_train_job(
+        {"stage": "train", "trainingConfig": {"iterations": 1, "renderMode": "MIP"}},
+        inputs_dir=inputs_dir,
+        output_dir=tmp_path / "job_out",
+        emit_fn=lambda ev: None,
+        ensure_cuda_arch_fn=lambda: None,
+    )
+    assert forwarded == ["mip"]
+
+
+def test_reconstruct_matching_heartbeat_emits_progress_and_stops_cleanly(tmp_path: Path):
+    db_path = tmp_path / "database.db"
+    assert kernels_cli._read_colmap_match_count(db_path) is None
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute("CREATE TABLE matches (pair_id INTEGER PRIMARY KEY, rows INTEGER, cols INTEGER, data BLOB)")
+        conn.executemany(
+            "INSERT INTO matches (pair_id, rows, cols, data) VALUES (?, ?, ?, ?)",
+            [(i, 10, 2, b"") for i in range(42)],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    assert kernels_cli._read_colmap_match_count(db_path) == 42
+
+    emitted: list[dict[str, Any]] = []
+    got_event = threading.Event()
+
+    def _emit(ev: dict[str, Any]) -> None:
+        emitted.append(ev)
+        got_event.set()
+
+    stop_ev, thread = kernels_cli.start_matching_heartbeat(
+        db_path=db_path,
+        solver="glomap",
+        matcher="exhaustive",
+        total_images=377,
+        emit_fn=_emit,
+        query_gpu_fn=lambda: {"deviceName": "Tesla T4", "utilizationPercent": 98.0},
+        interval_seconds=0.02,
+    )
+    try:
+        assert thread.daemon is True
+        assert got_event.wait(timeout=2.0), "Heartbeat did not emit progress event in time"
+    finally:
+        stop_ev.set()
+        thread.join(timeout=2.0)
+
+    assert not thread.is_alive()
+    assert len(emitted) >= 1
+    ev = emitted[0]
+    assert ev["kind"] == "progress"
+    assert ev["phase"] == "reconstructing"
+    assert ev["subphase"] == "match:exhaustive"
+    assert "42 matched pairs" in ev["detail"]
+    assert ev["reconstruction"] == {
+        "solver": "glomap",
+        "stageName": "matching",
+        "registeredImages": 0,
+        "totalImages": 377,
+    }
+    assert ev["gpu"] == {"deviceName": "Tesla T4", "utilizationPercent": 98.0}

@@ -181,6 +181,7 @@ def _install_fake_training_stack(
     fake_torch.cat = lambda seq, dim=-1: seq[0]
     fake_torch.exp = lambda t: t
     fake_torch.sigmoid = lambda t: t
+    fake_torch.abs = lambda t: t
     fake_torch.log10 = lambda t: _FakeTensor(1.0, ())
 
     class _FakeParameter(_FakeTensor):
@@ -200,6 +201,20 @@ def _install_fake_training_stack(
         def zero_grad(self, set_to_none: bool = True) -> None:
             return None
 
+    class _FakeExponentialLR:
+        def __init__(self, optimizer: _FakeAdam, gamma: float):
+            self.optimizer = optimizer
+            self.gamma = gamma
+            self._last_lr = [g["lr"] for g in optimizer.param_groups]
+
+        def step(self) -> None:
+            for g in self.optimizer.param_groups:
+                g["lr"] *= self.gamma
+            self._last_lr = [g["lr"] for g in self.optimizer.param_groups]
+
+        def get_last_lr(self) -> list[float]:
+            return list(self._last_lr)
+
     fake_nn = types.ModuleType("torch.nn")
     fake_nn.Parameter = _FakeParameter
     fake_nn.ParameterDict = _FakeParamDict
@@ -208,12 +223,16 @@ def _install_fake_training_stack(
     fake_F.l1_loss = lambda a, b: _FakeTensor(0.05, ())
     fake_optim = types.ModuleType("torch.optim")
     fake_optim.Adam = _FakeAdam
+    fake_lr_sched = types.ModuleType("torch.optim.lr_scheduler")
+    fake_lr_sched.ExponentialLR = _FakeExponentialLR
+    fake_optim.lr_scheduler = fake_lr_sched
     fake_torch.nn = fake_nn
     fake_torch.optim = fake_optim
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
     monkeypatch.setitem(sys.modules, "torch.nn", fake_nn)
     monkeypatch.setitem(sys.modules, "torch.nn.functional", fake_F)
     monkeypatch.setitem(sys.modules, "torch.optim", fake_optim)
+    monkeypatch.setitem(sys.modules, "torch.optim.lr_scheduler", fake_lr_sched)
 
     # PIL
     class _FakeImageObj:
@@ -456,13 +475,11 @@ def test_both_runners_undistort_scale_maxres_and_stream_from_disk(
         assert math.isclose(rc["K"][0][2], 500.0)
         assert math.isclose(rc["K"][1][2], 250.0)
 
-    # 3. On-demand disk streaming: only the 3 stepped frames were decoded/resized — frames 3..5 never loaded!
-    assert trace["decoded_paths"] == ["frame_000.jpg", "frame_001.jpg", "frame_002.jpg"]
-    assert trace["resized_calls"] == [
-        ("frame_000.jpg", (1000, 500)),
-        ("frame_001.jpg", (1000, 500)),
-        ("frame_002.jpg", (1000, 500)),
-    ]
+    # 3. On-demand disk streaming: only the 3 stepped (shuffled) frames were decoded/resized — the other 3 never loaded!
+    assert len(trace["decoded_paths"]) == 3
+    assert len(set(trace["decoded_paths"])) == 3
+    assert set(trace["decoded_paths"]).issubset(set(names))
+    assert trace["resized_calls"] == [(p, (1000, 500)) for p in trace["decoded_paths"]]
     assert len(trace["export_calls"]) == 1
 
 
