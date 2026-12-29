@@ -1,0 +1,812 @@
+[
+  {
+    "name": "path_traversal_in_files",
+    "expectedErrorCode": "invalidSubmission",
+    "payload": {
+      "stage": "reconstruct",
+      "attemptId": "attempt-invalid-01",
+      "sourceCaptureId": "capture-invalid-01",
+      "files": [
+        {
+          "role": "capture",
+          "relativePath": "../../etc/passwd",
+          "byteCount": 128,
+          "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+        }
+      ]
+    }
+  },
+  {
+    "name": "absolute_path_in_files",
+    "expectedErrorCode": "invalidSubmission",
+    "payload": {
+      "stage": "reconstruct",
+      "attemptId": "attempt-invalid-02",
+      "sourceCaptureId": "capture-invalid-02",
+      "files": [
+        {
+          "role": "capture",
+          "relativePath": "/etc/passwd",
+          "byteCount": 128,
+          "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+        }
+      ]
+    }
+  },
+  {
+    "name": "duplicate_manifest_keys",
+    "expectedErrorCode": "invalidSubmission",
+    "payload": {
+      "stage": "reconstruct",
+      "attemptId": "attempt-invalid-03",
+      "sourceCaptureId": "capture-invalid-03",
+      "files": [
+        {
+          "role": "capture",
+          "relativePath": "selected_00001.jpg",
+          "byteCount": 1024,
+          "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+        },
+        {
+          "role": "capture",
+          "relativePath": "selected_00001.jpg",
+          "byteCount": 1024,
+          "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+        }
+      ]
+    }
+  },
+  {
+    "name": "invalid_sha256_digest",
+    "expectedErrorCode": "invalidSubmission",
+    "payload": {
+      "stage": "reconstruct",
+      "attemptId": "attempt-invalid-04",
+      "sourceCaptureId": "capture-invalid-04",
+      "files": [
+        {
+          "role": "capture",
+          "relativePath": "selected_00001.jpg",
+          "byteCount": 1024,
+          "sha256": "not-a-valid-sha256"
+        }
+      ]
+    }
+  },
+  {
+    "name": "contradictory_matcher_and_match_pairs_path",
+    "expectedErrorCode": "invalidSubmission",
+    "payload": {
+      "stage": "reconstruct",
+      "attemptId": "attempt-invalid-05",
+      "sourceCaptureId": "capture-invalid-05",
+      "reconstructionConfig": {
+        "solver": "glomap",
+        "matcher": "exhaustive",
+        "matchPairsPath": "colmap-match-pairs.txt"
+      },
+      "files": [
+        {
+          "role": "reconstruction",
+          "relativePath": "colmap-match-pairs.txt",
+          "byteCount": 64,
+          "sha256": "2222222222222222222222222222222222222222222222222222222222222222"
+        }
+      ]
+    }
+  },
+  {
+    "name": "pairs_matcher_missing_match_pairs_path",
+    "expectedErrorCode": "invalidSubmission",
+    "payload": {
+      "stage": "reconstruct",
+      "attemptId": "attempt-invalid-06",
+      "sourceCaptureId": "capture-invalid-06",
+      "reconstructionConfig": {
+        "solver": "glomap",
+        "matcher": "pairs"
+      },
+      "files": []
+    }
+  },
+  {
+    "name": "undeclared_match_pairs_path",
+    "expectedErrorCode": "invalidSubmission",
+    "payload": {
+      "stage": "reconstruct",
+      "attemptId": "attempt-invalid-07",
+      "sourceCaptureId": "capture-invalid-07",
+      "reconstructionConfig": {
+        "solver": "glomap",
+        "matcher": "pairs",
+        "matchPairsPath": "missing-pairs.txt"
+      },
+      "files": [
+        {
+          "role": "capture",
+          "relativePath": "cam-01/frame_0001.jpg",
+          "byteCount": 1024,
+          "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+        }
+      ]
+    }
+  },
+  {
+    "name": "invalid_camera_group_name_traversal",
+    "expectedErrorCode": "invalidSubmission",
+    "payload": {
+      "stage": "reconstruct",
+      "attemptId": "attempt-invalid-08",
+      "sourceCaptureId": "capture-invalid-08",
+      "reconstructionConfig": {
+        "cameraGrouping": "per_folder",
+        "cameraModelsByGroup": {
+          "../cam-01": "OPENCV"
+        }
+      },
+      "files": []
+    }
+  },
+  {
+    "name": "splat_role_in_non_refine_stage",
+    "expectedErrorCode": "invalidSubmission",
+    "payload": {
+      "stage": "train",
+      "attemptId": "attempt-invalid-09",
+      "sourceCaptureId": "capture-invalid-09",
+      "files": [
+        {
+          "role": "splat",
+          "relativePath": "parent.ply",
+          "byteCount": 4096,
+          "sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        }
+      ]
+    }
+  },
+  {
+    "name": "refine_missing_splat_file",
+    "expectedErrorCode": "invalidSubmission",
+    "payload": {
+      "stage": "refine",
+      "attemptId": "attempt-invalid-10",
+      "sourceCaptureId": "capture-invalid-10",
+      "refineConfig": {
+        "mode": "repair_artifacts",
+        "model": "mock",
+        "strength": "balanced",
+        "distillSteps": 1000
+      },
+      "files": [
+        {
+          "role": "capture",
+          "relativePath": "selected_00001.jpg",
+          "byteCount": 1024,
+          "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+        }
+      ]
+    }
+  },
+  {
+    "name": "refine_non_ply_splat_file",
+    "expectedErrorCode": "invalidSubmission",
+    "payload": {
+      "stage": "refine",
+      "attemptId": "attempt-invalid-11",
+      "sourceCaptureId": "capture-invalid-11",
+      "refineConfig": {
+        "mode": "repair_artifacts",
+        "model": "mock",
+        "strength": "balanced",
+        "distillSteps": 1000
+      },
+      "files": [
+        {
+          "role": "splat",
+          "relativePath": "parent.bin",
+          "byteCount": 4096,
+          "sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        }
+      ]
+    }
+  },
+  {
+    "name": "non_orthonormal_world_to_camera",
+    "expectedErrorCode": "invalidSubmission",
+    "payload": {
+      "stage": "refine",
+      "attemptId": "attempt-invalid-12",
+      "sourceCaptureId": "capture-invalid-12",
+      "refineConfig": {
+        "mode": "fill_angles",
+        "model": "mock",
+        "strength": "balanced",
+        "distillSteps": 1000,
+        "targetCameras": [
+          {
+            "id": "pin-bad-scale",
+            "worldToCamera": [
+              [2.0, 0.0, 0.0, 0.0],
+              [0.0, 2.0, 0.0, 0.0],
+              [0.0, 0.0, 2.0, 0.0],
+              [0.0, 0.0, 0.0, 1.0]
+            ],
+            "width": 1280,
+            "height": 720,
+            "fx": 1000.0,
+            "fy": 1000.0,
+            "cx": 640.0,
+            "cy": 360.0
+          },
+          {
+            "id": "pin-ok-2",
+            "worldToCamera": [
+              [1.0, 0.0, 0.0, 1.0],
+              [0.0, 1.0, 0.0, 0.0],
+              [0.0, 0.0, 1.0, 0.0],
+              [0.0, 0.0, 0.0, 1.0]
+            ],
+            "width": 1280,
+            "height": 720,
+            "fx": 1000.0,
+            "fy": 1000.0,
+            "cx": 640.0,
+            "cy": 360.0
+          },
+          {
+            "id": "pin-ok-3",
+            "worldToCamera": [
+              [1.0, 0.0, 0.0, -1.0],
+              [0.0, 1.0, 0.0, 0.0],
+              [0.0, 0.0, 1.0, 0.0],
+              [0.0, 0.0, 0.0, 1.0]
+            ],
+            "width": 1280,
+            "height": 720,
+            "fx": 1000.0,
+            "fy": 1000.0,
+            "cx": 640.0,
+            "cy": 360.0
+          }
+        ]
+      },
+      "files": [
+        {
+          "role": "splat",
+          "relativePath": "parent.ply",
+          "byteCount": 4096,
+          "sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        }
+      ]
+    }
+  },
+  {
+    "name": "reflection_world_to_camera_det_minus_one",
+    "expectedErrorCode": "invalidSubmission",
+    "payload": {
+      "stage": "refine",
+      "attemptId": "attempt-invalid-13",
+      "sourceCaptureId": "capture-invalid-13",
+      "refineConfig": {
+        "mode": "fill_angles",
+        "model": "mock",
+        "strength": "balanced",
+        "distillSteps": 1000,
+        "targetCameras": [
+          {
+            "id": "pin-reflection",
+            "worldToCamera": [
+              [-1.0, 0.0, 0.0, 0.0],
+              [0.0, 1.0, 0.0, 0.0],
+              [0.0, 0.0, 1.0, 0.0],
+              [0.0, 0.0, 0.0, 1.0]
+            ],
+            "width": 1280,
+            "height": 720,
+            "fx": 1000.0,
+            "fy": 1000.0,
+            "cx": 640.0,
+            "cy": 360.0
+          },
+          {
+            "id": "pin-ok-2",
+            "worldToCamera": [
+              [1.0, 0.0, 0.0, 1.0],
+              [0.0, 1.0, 0.0, 0.0],
+              [0.0, 0.0, 1.0, 0.0],
+              [0.0, 0.0, 0.0, 1.0]
+            ],
+            "width": 1280,
+            "height": 720,
+            "fx": 1000.0,
+            "fy": 1000.0,
+            "cx": 640.0,
+            "cy": 360.0
+          },
+          {
+            "id": "pin-ok-3",
+            "worldToCamera": [
+              [1.0, 0.0, 0.0, -1.0],
+              [0.0, 1.0, 0.0, 0.0],
+              [0.0, 0.0, 1.0, 0.0],
+              [0.0, 0.0, 0.0, 1.0]
+            ],
+            "width": 1280,
+            "height": 720,
+            "fx": 1000.0,
+            "fy": 1000.0,
+            "cx": 640.0,
+            "cy": 360.0
+          }
+        ]
+      },
+      "files": [
+        {
+          "role": "splat",
+          "relativePath": "parent.ply",
+          "byteCount": 4096,
+          "sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        }
+      ]
+    }
+  },
+  {
+    "name": "invalid_world_to_camera_bottom_row",
+    "expectedErrorCode": "invalidSubmission",
+    "payload": {
+      "stage": "refine",
+      "attemptId": "attempt-invalid-14",
+      "sourceCaptureId": "capture-invalid-14",
+      "refineConfig": {
+        "mode": "fill_angles",
+        "model": "mock",
+        "strength": "balanced",
+        "distillSteps": 1000,
+        "targetCameras": [
+          {
+            "id": "pin-bad-bottom",
+            "worldToCamera": [
+              [1.0, 0.0, 0.0, 0.0],
+              [0.0, 1.0, 0.0, 0.0],
+              [0.0, 0.0, 1.0, 0.0],
+              [0.0, 0.0, 0.0, 2.0]
+            ],
+            "width": 1280,
+            "height": 720,
+            "fx": 1000.0,
+            "fy": 1000.0,
+            "cx": 640.0,
+            "cy": 360.0
+          },
+          {
+            "id": "pin-ok-2",
+            "worldToCamera": [
+              [1.0, 0.0, 0.0, 1.0],
+              [0.0, 1.0, 0.0, 0.0],
+              [0.0, 0.0, 1.0, 0.0],
+              [0.0, 0.0, 0.0, 1.0]
+            ],
+            "width": 1280,
+            "height": 720,
+            "fx": 1000.0,
+            "fy": 1000.0,
+            "cx": 640.0,
+            "cy": 360.0
+          },
+          {
+            "id": "pin-ok-3",
+            "worldToCamera": [
+              [1.0, 0.0, 0.0, -1.0],
+              [0.0, 1.0, 0.0, 0.0],
+              [0.0, 0.0, 1.0, 0.0],
+              [0.0, 0.0, 0.0, 1.0]
+            ],
+            "width": 1280,
+            "height": 720,
+            "fx": 1000.0,
+            "fy": 1000.0,
+            "cx": 640.0,
+            "cy": 360.0
+          }
+        ]
+      },
+      "files": [
+        {
+          "role": "splat",
+          "relativePath": "parent.ply",
+          "byteCount": 4096,
+          "sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        }
+      ]
+    }
+  },
+  {
+    "name": "missing_meters_per_source_unit_with_surface_constraints",
+    "expectedErrorCode": "invalidSubmission",
+    "payload": {
+      "stage": "refine",
+      "attemptId": "attempt-invalid-15",
+      "sourceCaptureId": "capture-invalid-15",
+      "refineConfig": {
+        "mode": "water_reflective",
+        "model": "mock",
+        "strength": "balanced",
+        "distillSteps": 1000,
+        "surfaceConstraints": [
+          {
+            "kind": "water",
+            "center": [0.0, 0.0, 0.0],
+            "rotationXYZW": [0.0, 0.0, 0.0, 1.0],
+            "halfExtentsXZ": [2.0, 3.0],
+            "thicknessMeters": 0.25
+          }
+        ]
+      },
+      "files": [
+        {
+          "role": "splat",
+          "relativePath": "parent.ply",
+          "byteCount": 4096,
+          "sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        }
+      ]
+    }
+  },
+  {
+    "name": "non_unit_surface_quaternion",
+    "expectedErrorCode": "invalidSubmission",
+    "payload": {
+      "stage": "refine",
+      "attemptId": "attempt-invalid-16",
+      "sourceCaptureId": "capture-invalid-16",
+      "refineConfig": {
+        "mode": "water_reflective",
+        "model": "mock",
+        "strength": "balanced",
+        "distillSteps": 1000,
+        "metersPerSourceUnit": 1.0,
+        "surfaceConstraints": [
+          {
+            "kind": "glass",
+            "center": [0.0, 0.0, 0.0],
+            "rotationXYZW": [1.0, 1.0, 1.0, 1.0],
+            "halfExtentsXZ": [2.0, 3.0],
+            "thicknessMeters": 0.1
+          }
+        ]
+      },
+      "files": [
+        {
+          "role": "splat",
+          "relativePath": "parent.ply",
+          "byteCount": 4096,
+          "sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        }
+      ]
+    }
+  },
+  {
+    "name": "out_of_range_distill_steps_high",
+    "expectedErrorCode": "invalidSubmission",
+    "payload": {
+      "stage": "refine",
+      "attemptId": "attempt-invalid-17",
+      "sourceCaptureId": "capture-invalid-17",
+      "refineConfig": {
+        "mode": "repair_artifacts",
+        "model": "mock",
+        "strength": "balanced",
+        "distillSteps": 25000
+      },
+      "files": [
+        {
+          "role": "splat",
+          "relativePath": "parent.ply",
+          "byteCount": 4096,
+          "sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        }
+      ]
+    }
+  },
+  {
+    "name": "out_of_range_distill_steps_zero",
+    "expectedErrorCode": "invalidSubmission",
+    "payload": {
+      "stage": "refine",
+      "attemptId": "attempt-invalid-18",
+      "sourceCaptureId": "capture-invalid-18",
+      "refineConfig": {
+        "mode": "repair_artifacts",
+        "model": "mock",
+        "strength": "balanced",
+        "distillSteps": 0
+      },
+      "files": [
+        {
+          "role": "splat",
+          "relativePath": "parent.ply",
+          "byteCount": 4096,
+          "sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        }
+      ]
+    }
+  },
+  {
+    "name": "out_of_range_anchor_real_view_weight",
+    "expectedErrorCode": "invalidSubmission",
+    "payload": {
+      "stage": "refine",
+      "attemptId": "attempt-invalid-19",
+      "sourceCaptureId": "capture-invalid-19",
+      "refineConfig": {
+        "mode": "repair_artifacts",
+        "model": "mock",
+        "strength": "balanced",
+        "distillSteps": 1000,
+        "anchorRealViewWeight": 1.5
+      },
+      "files": [
+        {
+          "role": "splat",
+          "relativePath": "parent.ply",
+          "byteCount": 4096,
+          "sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        }
+      ]
+    }
+  },
+  {
+    "name": "fill_angles_too_few_target_cameras",
+    "expectedErrorCode": "invalidSubmission",
+    "payload": {
+      "stage": "refine",
+      "attemptId": "attempt-invalid-20",
+      "sourceCaptureId": "capture-invalid-20",
+      "refineConfig": {
+        "mode": "fill_angles",
+        "model": "mock",
+        "strength": "balanced",
+        "distillSteps": 1000,
+        "targetCameras": [
+          {
+            "id": "pin-1",
+            "worldToCamera": [
+              [1.0, 0.0, 0.0, 0.0],
+              [0.0, 1.0, 0.0, 0.0],
+              [0.0, 0.0, 1.0, 0.0],
+              [0.0, 0.0, 0.0, 1.0]
+            ],
+            "width": 1280,
+            "height": 720,
+            "fx": 1000.0,
+            "fy": 1000.0,
+            "cx": 640.0,
+            "cy": 360.0
+          },
+          {
+            "id": "pin-2",
+            "worldToCamera": [
+              [1.0, 0.0, 0.0, 1.0],
+              [0.0, 1.0, 0.0, 0.0],
+              [0.0, 0.0, 1.0, 0.0],
+              [0.0, 0.0, 0.0, 1.0]
+            ],
+            "width": 1280,
+            "height": 720,
+            "fx": 1000.0,
+            "fy": 1000.0,
+            "cx": 640.0,
+            "cy": 360.0
+          }
+        ]
+      },
+      "files": [
+        {
+          "role": "splat",
+          "relativePath": "parent.ply",
+          "byteCount": 4096,
+          "sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        }
+      ]
+    }
+  },
+  {
+    "name": "duplicate_target_camera_ids",
+    "expectedErrorCode": "invalidSubmission",
+    "payload": {
+      "stage": "refine",
+      "attemptId": "attempt-invalid-21",
+      "sourceCaptureId": "capture-invalid-21",
+      "refineConfig": {
+        "mode": "fill_angles",
+        "model": "mock",
+        "strength": "balanced",
+        "distillSteps": 1000,
+        "targetCameras": [
+          {
+            "id": "pin-dup",
+            "worldToCamera": [
+              [1.0, 0.0, 0.0, 0.0],
+              [0.0, 1.0, 0.0, 0.0],
+              [0.0, 0.0, 1.0, 0.0],
+              [0.0, 0.0, 0.0, 1.0]
+            ],
+            "width": 1280,
+            "height": 720,
+            "fx": 1000.0,
+            "fy": 1000.0,
+            "cx": 640.0,
+            "cy": 360.0
+          },
+          {
+            "id": "pin-dup",
+            "worldToCamera": [
+              [1.0, 0.0, 0.0, 1.0],
+              [0.0, 1.0, 0.0, 0.0],
+              [0.0, 0.0, 1.0, 0.0],
+              [0.0, 0.0, 0.0, 1.0]
+            ],
+            "width": 1280,
+            "height": 720,
+            "fx": 1000.0,
+            "fy": 1000.0,
+            "cx": 640.0,
+            "cy": 360.0
+          },
+          {
+            "id": "pin-3",
+            "worldToCamera": [
+              [1.0, 0.0, 0.0, -1.0],
+              [0.0, 1.0, 0.0, 0.0],
+              [0.0, 0.0, 1.0, 0.0],
+              [0.0, 0.0, 0.0, 1.0]
+            ],
+            "width": 1280,
+            "height": 720,
+            "fx": 1000.0,
+            "fy": 1000.0,
+            "cx": 640.0,
+            "cy": 360.0
+          }
+        ]
+      },
+      "files": [
+        {
+          "role": "splat",
+          "relativePath": "parent.ply",
+          "byteCount": 4096,
+          "sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        }
+      ]
+    }
+  },
+  {
+    "name": "unadvertised_refine_model",
+    "expectedErrorCode": "invalidSubmission",
+    "allowedRefineModels": ["mock"],
+    "payload": {
+      "stage": "refine",
+      "attemptId": "attempt-invalid-22",
+      "sourceCaptureId": "capture-invalid-22",
+      "refineConfig": {
+        "mode": "repair_artifacts",
+        "model": "difix_ref",
+        "strength": "balanced",
+        "distillSteps": 1000
+      },
+      "files": [
+        {
+          "role": "splat",
+          "relativePath": "parent.ply",
+          "byteCount": 4096,
+          "sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        },
+        {
+          "role": "capture",
+          "relativePath": "selected_00001.jpg",
+          "byteCount": 1024,
+          "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+        },
+        {
+          "role": "reconstruction",
+          "relativePath": "reconstruction-bundle.tar",
+          "byteCount": 2048,
+          "sha256": "3333333333333333333333333333333333333333333333333333333333333333"
+        }
+      ]
+    }
+  },
+  {
+    "name": "unsupported_mode_for_refine_model",
+    "expectedErrorCode": "invalidSubmission",
+    "payload": {
+      "stage": "refine",
+      "attemptId": "attempt-invalid-23",
+      "sourceCaptureId": "capture-invalid-23",
+      "refineConfig": {
+        "mode": "sky_outpaint",
+        "model": "genfusion",
+        "strength": "balanced",
+        "distillSteps": 1000
+      },
+      "files": [
+        {
+          "role": "splat",
+          "relativePath": "parent.ply",
+          "byteCount": 4096,
+          "sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        },
+        {
+          "role": "capture",
+          "relativePath": "selected_00001.jpg",
+          "byteCount": 1024,
+          "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+        },
+        {
+          "role": "reconstruction",
+          "relativePath": "reconstruction-bundle.tar",
+          "byteCount": 2048,
+          "sha256": "3333333333333333333333333333333333333333333333333333333333333333"
+        }
+      ]
+    }
+  },
+  {
+    "name": "missing_required_capture_frames_for_difix_ref",
+    "expectedErrorCode": "invalidSubmission",
+    "payload": {
+      "stage": "refine",
+      "attemptId": "attempt-invalid-24",
+      "sourceCaptureId": "capture-invalid-24",
+      "refineConfig": {
+        "mode": "repair_artifacts",
+        "model": "difix_ref",
+        "strength": "balanced",
+        "distillSteps": 1000
+      },
+      "files": [
+        {
+          "role": "splat",
+          "relativePath": "parent.ply",
+          "byteCount": 4096,
+          "sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        },
+        {
+          "role": "reconstruction",
+          "relativePath": "reconstruction-bundle.tar",
+          "byteCount": 2048,
+          "sha256": "3333333333333333333333333333333333333333333333333333333333333333"
+        }
+      ]
+    }
+  },
+  {
+    "name": "missing_required_reconstruction_for_difix_ref",
+    "expectedErrorCode": "invalidSubmission",
+    "payload": {
+      "stage": "refine",
+      "attemptId": "attempt-invalid-25",
+      "sourceCaptureId": "capture-invalid-25",
+      "refineConfig": {
+        "mode": "repair_artifacts",
+        "model": "difix_ref",
+        "strength": "balanced",
+        "distillSteps": 1000
+      },
+      "files": [
+        {
+          "role": "splat",
+          "relativePath": "parent.ply",
+          "byteCount": 4096,
+          "sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        },
+        {
+          "role": "capture",
+          "relativePath": "selected_00001.jpg",
+          "byteCount": 1024,
+          "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+        }
+      ]
+    }
+  }
+]

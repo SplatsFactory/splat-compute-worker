@@ -1,0 +1,43 @@
+{
+  "jobId": "job-train-gsplat-0001",
+  "stage": "train",
+  "attemptId": "attempt-train-01",
+  "sourceCaptureId": "capture-courtyard-01",
+  "componentId": "comp-main",
+  "captureSessionId": "session-courtyard-01",
+  "runsProductLoop": true,
+  "reuseCachedCapture": true,
+  "trainingConfig": {
+    "trainer": "gsplat",
+    "iterations": 15000,
+    "maxSplats": 3000000,
+    "maxResolution": 2160,
+    "previewIntervalSteps": 1000,
+    "previewMaxSplats": 100000,
+    "previewRenderIntervalSteps": 500,
+    "scenePrep": {
+      "orientation": [0.0, 0.0, 0.0, 1.0],
+      "crop": null
+    }
+  },
+  "files": [
+    {
+      "role": "capture",
+      "relativePath": "selected_00001.jpg",
+      "byteCount": 412890,
+      "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+    },
+    {
+      "role": "capture",
+      "relativePath": "selected_00002.jpg",
+      "byteCount": 418204,
+      "sha256": "2222222222222222222222222222222222222222222222222222222222222222"
+    },
+    {
+      "role": "reconstruction",
+      "relativePath": "reconstruction-bundle.tar",
+      "byteCount": 262144,
+      "sha256": "3333333333333333333333333333333333333333333333333333333333333333"
+    }
+  ]
+}

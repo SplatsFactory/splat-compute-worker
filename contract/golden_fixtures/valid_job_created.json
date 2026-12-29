@@ -1,0 +1,24 @@
+{
+  "jobId": "job-train-gsplat-0001",
+  "stage": "train",
+  "state": "uploading",
+  "lastEventSequence": 0,
+  "acceptedFiles": [
+    {
+      "role": "capture",
+      "relativePath": "selected_00001.jpg",
+      "byteCount": 412890,
+      "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+    }
+  ],
+  "missingFiles": [
+    {
+      "role": "reconstruction",
+      "relativePath": "reconstruction-bundle.tar",
+      "byteCount": 262144,
+      "sha256": "3333333333333333333333333333333333333333333333333333333333333333"
+    }
+  ],
+  "chunkSizeBytes": 4194304,
+  "heartbeatIntervalSeconds": 15
+}

@@ -1,0 +1,198 @@
+[
+  {
+    "sequence": 1,
+    "occurredAt": "2026-12-29T10:00:00Z",
+    "kind": "started",
+    "stage": "reconstruct",
+    "phase": "reconstructing",
+    "detail": "Started reconstruct on linux-cuda"
+  },
+  {
+    "sequence": 2,
+    "occurredAt": "2026-12-29T10:00:02Z",
+    "kind": "loading",
+    "stage": "reconstruct",
+    "phase": "loading",
+    "subphase": "env:cuda",
+    "detail": "Loaded CUDA SIFT & GLOMAP runtime"
+  },
+  {
+    "sequence": 3,
+    "occurredAt": "2026-12-29T10:00:15Z",
+    "kind": "progress",
+    "stage": "reconstruct",
+    "phase": "reconstructing",
+    "subphase": "glomap:matching",
+    "detail": "CUDA SIFT matching block 4 / 4",
+    "current": 4,
+    "total": 4,
+    "reconstruction": {
+      "solver": "glomap",
+      "stageName": "matching",
+      "currentBlock": 4,
+      "totalBlocks": 4,
+      "secondsPerBlock": 0.45,
+      "registeredImages": 32,
+      "totalImages": 36,
+      "sparsePointCount": 14280,
+      "meanReprojectionError": 0.58,
+      "cameraGroups": [
+        {
+          "group": "cam-01-wide",
+          "totalImages": 18,
+          "registeredImages": 18,
+          "cameraModel": "SIMPLE_RADIAL"
+        },
+        {
+          "group": "cam-02-ultra",
+          "totalImages": 14,
+          "registeredImages": 14,
+          "cameraModel": "OPENCV_FISHEYE"
+        },
+        {
+          "group": "cam-03-tele",
+          "totalImages": 4,
+          "registeredImages": 0,
+          "cameraModel": "OPENCV"
+        }
+      ]
+    },
+    "gpu": {
+      "providerName": "Linux CUDA",
+      "deviceName": "NVIDIA L4",
+      "utilizationPercent": 92.5,
+      "vramUsedBytes": 3400000000,
+      "vramTotalBytes": 24152899584,
+      "computeUnitsUsed": 0.04,
+      "computeUnitRatePerHour": 2.73,
+      "estimatedRemainingSeconds": 12.5
+    }
+  },
+  {
+    "sequence": 4,
+    "occurredAt": "2026-12-29T10:00:16Z",
+    "kind": "warning",
+    "stage": "reconstruct",
+    "phase": "reconstructing",
+    "subphase": "camera_groups",
+    "detail": "Camera group 'cam-03-tele' registered 0/4 images in largest sparse component"
+  },
+  {
+    "sequence": 5,
+    "occurredAt": "2026-12-29T10:01:00Z",
+    "kind": "progress",
+    "stage": "train",
+    "phase": "training",
+    "subphase": "gsplat",
+    "detail": "Step 1000 / 10000 · loss 0.0842",
+    "current": 1000,
+    "total": 10000,
+    "training": {
+      "backendName": "gsplat-cuda",
+      "deviceName": "NVIDIA L4",
+      "currentStep": 1000,
+      "totalSteps": 10000,
+      "activeSplatCount": 420000,
+      "maxSplatCount": 3000000,
+      "stepsPerSecond": 48.2,
+      "elapsedSeconds": 20.75,
+      "loss": 0.0842,
+      "psnr": 23.45
+    },
+    "gpu": {
+      "providerName": "Linux CUDA",
+      "deviceName": "NVIDIA L4",
+      "utilizationPercent": 98.0,
+      "vramUsedBytes": 6442450944,
+      "vramTotalBytes": 24152899584,
+      "computeUnitsUsed": 0.12,
+      "computeUnitRatePerHour": 2.73,
+      "estimatedRemainingSeconds": 186.7
+    }
+  },
+  {
+    "sequence": 6,
+    "occurredAt": "2026-12-29T10:01:01Z",
+    "kind": "artifact",
+    "stage": "train",
+    "phase": "training",
+    "detail": "3D preview ready at step 1000",
+    "artifact": {
+      "id": "preview-splat-0001000",
+      "kind": "preview-splat",
+      "label": "preview_step_001000.ply",
+      "relativePath": "preview_step_001000.ply",
+      "byteCount": 2621440,
+      "sha256": "6666666666666666666666666666666666666666666666666666666666666666",
+      "contentType": "application/octet-stream",
+      "createdAt": "2026-12-29T10:01:01Z",
+      "step": 1000,
+      "cameraName": null,
+      "psnr": 23.45
+    }
+  },
+  {
+    "sequence": 7,
+    "occurredAt": "2026-12-29T10:01:02Z",
+    "kind": "artifact",
+    "stage": "train",
+    "phase": "training",
+    "detail": "Camera render ready at step 1000",
+    "artifact": {
+      "id": "preview-render-0001000",
+      "kind": "preview-render",
+      "label": "render_step_001000_cam0.jpg",
+      "relativePath": "render_step_001000_cam0.jpg",
+      "byteCount": 48120,
+      "sha256": "7777777777777777777777777777777777777777777777777777777777777777",
+      "contentType": "image/jpeg",
+      "createdAt": "2026-12-29T10:01:02Z",
+      "step": 1000,
+      "cameraName": "selected_00001.jpg",
+      "psnr": 23.45
+    }
+  },
+  {
+    "sequence": 8,
+    "occurredAt": "2026-12-29T10:02:10Z",
+    "kind": "eval",
+    "stage": "refine",
+    "phase": "refining",
+    "subphase": "refine:eval",
+    "detail": "Holdout eval: 26.42 dB (+0.34 dB vs baseline, mode=water_reflective)",
+    "eval": {
+      "mode": "water_reflective",
+      "model": "difix_ref",
+      "baselineHoldoutPsnr": 26.08,
+      "refinedHoldoutPsnr": 26.42,
+      "psnrDeltaDb": 0.34,
+      "meanVoidFraction": 0.032
+    }
+  },
+  {
+    "sequence": 9,
+    "occurredAt": "2026-12-29T10:02:15Z",
+    "kind": "finished",
+    "stage": "refine",
+    "phase": "completed",
+    "detail": "Refined 420000 splats (water_reflective via difix_ref, 1500 steps)",
+    "result": {
+      "status": "succeeded",
+      "message": "Refined 420000 splats (water_reflective via difix_ref, 1500 steps)",
+      "artifacts": [
+        {
+          "id": "splat-ply-final",
+          "kind": "splat-ply",
+          "label": "refined_water_reflective_1500.ply",
+          "relativePath": "refined_water_reflective_1500.ply",
+          "byteCount": 24117248,
+          "sha256": "8888888888888888888888888888888888888888888888888888888888888888",
+          "contentType": "application/octet-stream",
+          "createdAt": "2026-12-29T10:02:14Z",
+          "step": 1500,
+          "psnr": 26.42
+        }
+      ]
+    }
+  }
+]

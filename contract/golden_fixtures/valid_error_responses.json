@@ -1,0 +1,33 @@
+[
+  {
+    "error": "unauthorized",
+    "message": "Missing bearer token"
+  },
+  {
+    "error": "invalidSubmission",
+    "message": "refineConfig.metersPerSourceUnit is required whenever surfaceConstraints are supplied"
+  },
+  {
+    "error": "jobConflict",
+    "message": "Job 'job-1' already exists with a different submission payload"
+  },
+  {
+    "error": "missingFiles",
+    "message": "1 declared file(s) have not finished uploading",
+    "missingFiles": [
+      {
+        "role": "reconstruction",
+        "relativePath": "reconstruction-bundle.tar",
+        "byteCount": 262144,
+        "sha256": "3333333333333333333333333333333333333333333333333333333333333333"
+      }
+    ]
+  },
+  {
+    "error": "unknownJob"
+  },
+  {
+    "error": "payloadTooLarge",
+    "message": "Request body exceeds maximum allowed size of 1048576 bytes"
+  }
+]
