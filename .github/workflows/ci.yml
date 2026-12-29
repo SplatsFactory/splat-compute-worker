@@ -35,8 +35,8 @@ jobs:
           python3 scripts/build_colab_payload.py --out dist/splat-colab-payload.pyz
           (cd dist && sha256sum -c splat-colab-payload.pyz.sha256)
 
-  rust-tests-and-windows-check:
-    name: Rust tests, clippy & Windows cross-check
+  rust-linux-tests:
+    name: Rust tests & clippy (Linux)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -46,7 +46,6 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-          targets: x86_64-pc-windows-gnu
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
@@ -63,7 +62,31 @@ jobs:
           cargo clippy --manifest-path rust/Cargo.toml --locked --all-targets -- -D warnings
           cargo clippy --manifest-path rust/Cargo.toml --locked --all-targets --features splat-worker/nvml -- -D warnings
 
-      - name: Cross-check Windows target (x86_64-pc-windows-gnu)
+  rust-windows-tests:
+    name: Rust tests & clippy (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+
+      - name: Run Rust test suite on Windows (default and nvml)
+        shell: pwsh
         run: |
-          cargo check --manifest-path rust/Cargo.toml --locked --target x86_64-pc-windows-gnu
-          cargo check --manifest-path rust/Cargo.toml --locked --target x86_64-pc-windows-gnu --features splat-worker/nvml
+          cargo test --manifest-path rust/Cargo.toml --locked
+          cargo test --manifest-path rust/Cargo.toml --locked --features splat-worker/nvml
+
+      - name: Run Clippy lints on Windows (default and nvml)
+        shell: pwsh
+        run: |
+          cargo clippy --manifest-path rust/Cargo.toml --locked --all-targets -- -D warnings
+          cargo clippy --manifest-path rust/Cargo.toml --locked --all-targets --features splat-worker/nvml -- -D warnings
