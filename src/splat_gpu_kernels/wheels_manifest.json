@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "wheels": [
+    {
+      "gsplatVersion": "1.5.3",
+      "pythonTag": "cp313",
+      "torchMajorMinor": "2.14",
+      "cudaVersion": "13.0",
+      "machine": "x86_64",
+      "filename": "gsplat-1.5.3-cp313-cp313-linux_x86_64.whl",
+      "url": "https://github.com/SplatsFactory/splat-compute-worker/releases/download/wheels-gsplat-1.5.3-cu130-torch2.14-cp313/gsplat-1.5.3-cp313-cp313-linux_x86_64.whl",
+      "sha256": "fe081cee5df8e4587fd83a7b7b41c2696d43aa28aa88ad2e471b293ad549b76f",
+      "arches": "7.5;8.0;8.9+PTX"
+    }
+  ]
+}

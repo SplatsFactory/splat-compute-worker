@@ -1,0 +1,1045 @@
+"""Stateless CLI and stage executors (`reconstruct`, `train`, `refine`) for `splat-gpu-kernels`.
+
+Designed to be spawned directly by Rust `splat-worker` or Google Colab (`colab_bootstrap.py`).
+Reads `<job-dir>/submission.json`, resolves inputs strictly under `<job-dir>` (or `<job-dir>/inputs`
+when present), writes artifacts to `<output-dir>`, and emits redacted NDJSON events.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import tarfile
+import time
+import traceback
+from pathlib import Path
+from typing import Any, Callable, Collection, Sequence
+
+from .events import EventWriter, query_nvidia_gpu, redact_secrets
+from .reconstruct import (
+    camera_intrinsics,
+    compute_camera_group_stats,
+    extract_features_grouped,
+    list_capture_images,
+    locate_sparse_model,
+    resolve_match_pairs_file,
+    run_custom_pairs_matching,
+    run_two_stage_exhaustive_matching,
+    safe_image_path,
+    undistort_colmap_to_pinhole,
+)
+from .refine import (
+    build_fill_angles_trajectories,
+    build_repair_candidate_cameras,
+    clear_cuda_cache,
+    cuda_eval_holdout,
+    cuda_phase_a_render,
+    cuda_phase_b_enhance,
+    cuda_phase_c_distill,
+    execute_sequential_refine_rounds,
+    get_cuda_vram_stats,
+    load_ply_to_gsplat_params,
+    reconcile_matched_holdout_eval,
+    reset_cuda_peak_memory_stats,
+    run_with_oom_resolution_backoff,
+    save_gsplat_params_to_ply,
+    split_holdout_indices,
+)
+from .train import run_gsplat_training, write_sparse_points_as_splat_ply
+from .wheels import ensure_packages
+
+
+def ensure_cuda_arch_env() -> None:
+    """Populate TORCH_CUDA_ARCH_LIST from the active GPU capability when unset."""
+    import torch
+
+    if torch.cuda.is_available() and "TORCH_CUDA_ARCH_LIST" not in os.environ:
+        major, minor = torch.cuda.get_device_capability(0)
+        os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"
+
+
+def resolve_inputs_root(job_dir: Path) -> Path:
+    """Return `<job-dir>/inputs` if that layout exists, otherwise `<job-dir>` directly."""
+    candidate = job_dir / "inputs"
+    if candidate.is_dir():
+        return candidate
+    return job_dir
+
+
+def _default_write_sparse_snapshot(path: Path, pts: Any, max_points: int = 120_000) -> None:
+    rows = [
+        (float(r[0]), float(r[1]), float(r[2]), int(r[3]), int(r[4]), int(r[5]))
+        for r in pts
+    ]
+    write_sparse_points_as_splat_ply(path, rows, max_points=max_points)
+
+
+def run_reconstruct_job(
+    submission: dict[str, Any],
+    *,
+    inputs_dir: Path,
+    output_dir: Path,
+    emit_fn: Callable[[dict[str, Any]], Any],
+    query_gpu_fn: Callable[[], dict[str, Any]] = query_nvidia_gpu,
+    ensure_packages_fn: Callable[[Sequence[str]], None] | None = None,
+    write_sparse_snapshot_fn: Callable[[Path, Any], None] = _default_write_sparse_snapshot,
+) -> dict[str, Any]:
+    """Execute COLMAP/GLOMAP sparse reconstruction and emit NDJSON progress + artifacts."""
+    if ensure_packages_fn is not None:
+        ensure_packages_fn(["pycolmap-cuda12", "numpy"])
+    import numpy as np
+    import pycolmap
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    cfg = submission["reconstructionConfig"]
+    solver = str(cfg.get("solver", "glomap")).lower()
+    matcher = str(cfg.get("matcher", "exhaustive")).lower()
+    images_dir = inputs_dir / "capture"
+    db_path = output_dir / "database.db"
+    sparse_root = output_dir / "sparse"
+    sparse_root.mkdir(parents=True, exist_ok=True)
+    image_names = list_capture_images(images_dir)
+    total_images = len(image_names)
+    t0 = time.monotonic()
+
+    device = (
+        pycolmap.Device.cuda
+        if getattr(pycolmap, "has_cuda", False) and hasattr(pycolmap, "Device")
+        else pycolmap.Device.auto
+    )
+    emit_fn(
+        {
+            "kind": "progress",
+            "phase": "reconstructing",
+            "subphase": "extract",
+            "detail": f"Extracting SIFT features for {total_images} images on GPU",
+            "current": 0,
+            "total": 3,
+            "reconstruction": {
+                "solver": solver,
+                "stageName": "feature_extraction",
+                "registeredImages": 0,
+                "totalImages": total_images,
+            },
+            "gpu": query_gpu_fn(),
+        }
+    )
+    group_models = extract_features_grouped(
+        pycolmap,
+        db_path,
+        images_dir,
+        cfg,
+        image_names=image_names,
+        device=device,
+    )
+
+    pairs_path: Path | None = None
+    match_detail = f"Running {matcher} GPU matching"
+    if matcher == "pairs":
+        pairs_path, pair_count = resolve_match_pairs_file(submission, inputs_dir, images_dir)
+        match_detail = f"Running custom pairs matching ({pair_count} pairs)"
+    emit_fn(
+        {
+            "kind": "progress",
+            "phase": "reconstructing",
+            "subphase": f"match:{matcher}",
+            "detail": match_detail,
+            "current": 1,
+            "total": 3,
+            "reconstruction": {
+                "solver": solver,
+                "stageName": "matching",
+                "registeredImages": 0,
+                "totalImages": total_images,
+            },
+            "gpu": query_gpu_fn(),
+        }
+    )
+    if matcher == "pairs":
+        assert pairs_path is not None
+        run_custom_pairs_matching(
+            pycolmap,
+            db_path,
+            pairs_path,
+            use_gpu=bool(cfg.get("useGpu", True)),
+            device=device,
+        )
+    elif matcher == "sequential":
+        pycolmap.match_sequential(str(db_path), device=device)
+    else:
+        run_two_stage_exhaustive_matching(
+            pycolmap, db_path, use_gpu=bool(cfg.get("useGpu", True)), device=device
+        )
+
+    emit_fn(
+        {
+            "kind": "progress",
+            "phase": "reconstructing",
+            "subphase": f"map:{solver}",
+            "detail": f"Running {solver.upper()} mapper",
+            "current": 2,
+            "total": 3,
+            "gpu": query_gpu_fn(),
+        }
+    )
+    if solver == "glomap" and hasattr(pycolmap, "global_mapping"):
+        maps = pycolmap.global_mapping(str(db_path), str(images_dir), str(sparse_root))
+    else:
+        maps = pycolmap.incremental_mapping(str(db_path), str(images_dir), str(sparse_root))
+    if not maps:
+        raise RuntimeError("No sparse model reconstructed")
+
+    best_id, best = max(maps.items(), key=lambda kv: kv[1].num_reg_images())
+    best_dir = output_dir / "sparse_best"
+    best_dir.mkdir(exist_ok=True)
+    best.write_binary(str(best_dir))
+    best.write_text(str(best_dir))
+
+    if best.num_points3D() > 0:
+        pts = np.array([[*p.xyz, *p.color] for p in best.points3D.values()], dtype=np.float32)
+        snap_path = output_dir / "sparse_preview.ply"
+        write_sparse_snapshot_fn(snap_path, pts)
+        emit_fn(
+            {
+                "kind": "artifact",
+                "phase": "exporting",
+                "detail": f"Sparse point preview ready ({pts.shape[0]} pts)",
+                "remoteArtifact": {
+                    "kind": "sparse-snapshot",
+                    "label": "sparse_preview.ply",
+                    "remotePath": str(snap_path),
+                    "contentType": "application/octet-stream",
+                },
+            }
+        )
+
+    bundle = output_dir / "reconstruction-bundle.tar"
+    with tarfile.open(bundle, "w") as tar:
+        tar.add(best_dir, arcname=f"sparse/{best_id}")
+
+    emit_fn(
+        {
+            "kind": "artifact",
+            "phase": "exporting",
+            "detail": "Sparse reconstruction bundle ready",
+            "remoteArtifact": {
+                "kind": "reconstruction-bundle",
+                "label": "reconstruction-bundle.tar",
+                "remotePath": str(bundle),
+                "contentType": "application/x-tar",
+            },
+        }
+    )
+
+    camera_groups = compute_camera_group_stats(best, image_names, group_models=group_models)
+    for grp_stat in camera_groups:
+        if grp_stat["totalImages"] > 0 and grp_stat["registeredImages"] == 0:
+            emit_fn(
+                {
+                    "kind": "warning",
+                    "phase": "reconstructing",
+                    "subphase": "group_unregistered",
+                    "detail": (
+                        f"Camera group {grp_stat['group']!r} registered "
+                        f"0/{grp_stat['totalImages']} images"
+                    ),
+                }
+            )
+
+    recon_summary = {
+        "solver": solver,
+        "stageName": "completed",
+        "registeredImages": int(best.num_reg_images()),
+        "totalImages": total_images,
+        "sparsePointCount": int(best.num_points3D()),
+        "cameraGroups": camera_groups,
+    }
+    emit_fn(
+        {
+            "kind": "finished",
+            "phase": "completed",
+            "detail": (
+                f"{solver.upper()} registered {best.num_reg_images()} images "
+                f"({best.num_points3D()} pts) in {round(time.monotonic() - t0, 1)}s"
+            ),
+            "reconstruction": recon_summary,
+        }
+    )
+    return recon_summary
+
+
+def run_train_job(
+    submission: dict[str, Any],
+    *,
+    inputs_dir: Path,
+    output_dir: Path,
+    emit_fn: Callable[[dict[str, Any]], Any],
+    query_gpu_fn: Callable[[], dict[str, Any]] = query_nvidia_gpu,
+    ensure_packages_fn: Callable[[Sequence[str]], None] | None = None,
+    ensure_cuda_arch_fn: Callable[[], None] = ensure_cuda_arch_env,
+    final_ply_prefix: str = "gsplat",
+    finished_detail_suffix: str = "on GPU",
+) -> dict[str, Any]:
+    """Execute unified gsplat MCMC training and emit NDJSON progress + preview/final artifacts."""
+    if ensure_packages_fn is not None:
+        ensure_packages_fn(["pycolmap", "gsplat", "pytorch-msssim", "pillow"])
+    ensure_cuda_arch_fn()
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    cfg = submission["trainingConfig"]
+    iters = int(cfg.get("iterations", 10_000))
+    cap = int(cfg.get("maxSplats", 3_000_000))
+    preview_interval = max(100, int(cfg.get("previewIntervalSteps", 1000)))
+    preview_max_splats = int(cfg.get("previewMaxSplats", 100_000))
+    render_interval = max(100, int(cfg.get("previewRenderIntervalSteps", 500)))
+    max_res = int(cfg.get("maxResolution", 0) or 0)
+
+    sparse_dir = locate_sparse_model(inputs_dir / "reconstruction")
+
+    def _on_progress(info: dict[str, Any]) -> None:
+        emit_fn(
+            {
+                "kind": "progress",
+                "phase": "training",
+                "subphase": "gsplat",
+                "detail": (
+                    f"Step {info['currentStep']} / {info['totalSteps']} "
+                    f"· loss {info['loss']:.4f} · PSNR {info['psnr']} dB"
+                ),
+                "current": info["currentStep"],
+                "total": info["totalSteps"],
+                "training": {
+                    "backendName": "gsplat-cuda",
+                    "currentStep": info["currentStep"],
+                    "totalSteps": info["totalSteps"],
+                    "activeSplatCount": info["activeSplatCount"],
+                    "maxSplatCount": info["maxSplatCount"],
+                    "stepsPerSecond": info["stepsPerSecond"],
+                    "elapsedSeconds": info["elapsedSeconds"],
+                    "loss": info["loss"],
+                    "psnr": info["psnr"],
+                },
+                "gpu": query_gpu_fn(),
+            }
+        )
+
+    def _on_preview_render(render_path: Path, step: int, camera_name: str, psnr_r: float) -> None:
+        emit_fn(
+            {
+                "kind": "artifact",
+                "phase": "training",
+                "detail": f"Preview render at step {step} (PSNR {psnr_r} dB)",
+                "remoteArtifact": {
+                    "kind": "preview-render",
+                    "label": render_path.name,
+                    "remotePath": str(render_path),
+                    "contentType": "image/jpeg",
+                    "step": step,
+                    "cameraName": camera_name,
+                    "psnr": psnr_r,
+                },
+            }
+        )
+
+    def _on_preview_splat(prev_path: Path, step: int) -> None:
+        emit_fn(
+            {
+                "kind": "artifact",
+                "phase": "training",
+                "detail": f"Preview splat ready at step {step}",
+                "remoteArtifact": {
+                    "kind": "preview-splat",
+                    "label": prev_path.name,
+                    "remotePath": str(prev_path),
+                    "step": step,
+                },
+            }
+        )
+
+    outcome = run_gsplat_training(
+        sparse_dir=sparse_dir,
+        images_dir=inputs_dir / "capture",
+        undistort_dir=output_dir / "undistorted",
+        output_dir=output_dir,
+        final_ply_name=f"{final_ply_prefix}_{iters}.ply",
+        iterations=iters,
+        max_splats=cap,
+        preview_interval=preview_interval,
+        preview_max_splats=preview_max_splats,
+        render_interval=render_interval,
+        max_resolution=max_res,
+        on_undistort_progress=lambda detail: emit_fn(
+            {"kind": "progress", "phase": "training", "subphase": "undistort", "detail": detail}
+        ),
+        on_progress=_on_progress,
+        on_preview_render=_on_preview_render,
+        on_preview_splat=_on_preview_splat,
+    )
+    final_ply: Path = outcome["finalPly"]
+    emit_fn(
+        {
+            "kind": "artifact",
+            "phase": "exporting",
+            "detail": "Final trained PLY ready",
+            "remoteArtifact": {
+                "kind": "splat-ply",
+                "label": final_ply.name,
+                "remotePath": str(final_ply),
+                "step": iters,
+            },
+        }
+    )
+    emit_fn(
+        {
+            "kind": "finished",
+            "phase": "completed",
+            "detail": f"Trained {iters} steps {finished_detail_suffix}",
+        }
+    )
+    return outcome
+
+
+def run_refine_job(
+    submission: dict[str, Any],
+    *,
+    inputs_dir: Path,
+    output_dir: Path,
+    emit_fn: Callable[[dict[str, Any]], Any],
+    query_gpu_fn: Callable[[], dict[str, Any]] = query_nvidia_gpu,
+    ensure_packages_fn: Callable[[Sequence[str]], None] | None = None,
+    ensure_cuda_arch_fn: Callable[[], None] = ensure_cuda_arch_env,
+    supported_models: Collection[str] | None = None,
+    runtime_label: str = "GPU",
+    final_ply_prefix: str = "refined",
+) -> dict[str, Any]:
+    """24 GB L4 safe sequential refine pipeline (Phase A Render -> Phase B Enhance -> Phase C Distill)."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    cfg = submission["refineConfig"]
+    mode = str(cfg["mode"])
+    model_id = str(cfg["model"])
+    strength = str(cfg.get("strength", "balanced"))
+    total_steps = int(cfg.get("distillSteps", 1500))
+    anchor_weight = float(cfg.get("anchorRealViewWeight", 0.7))
+    preview_interval = max(1, int(cfg.get("previewIntervalSteps", 250)))
+    surface_constraints = list(cfg.get("surfaceConstraints") or [])
+    meters_per_unit = cfg.get("metersPerSourceUnit")
+    target_cameras = list(cfg.get("targetCameras") or [])
+
+    if supported_models is not None and model_id not in supported_models:
+        raise RuntimeError(
+            f"Refine model {model_id!r} is not implemented in {runtime_label} runtime "
+            f"(supported: {sorted(supported_models)})"
+        )
+
+    if ensure_packages_fn is not None:
+        ensure_packages_fn(
+            [
+                "pycolmap",
+                "gsplat",
+                "pytorch-msssim",
+                "pillow",
+                "diffusers",
+                "transformers",
+                "accelerate",
+                "peft",
+                "einops",
+            ]
+        )
+
+    import pycolmap
+    from PIL import Image
+
+    ensure_cuda_arch_fn()
+
+    splat_entry = next((f for f in submission.get("files", []) if f.get("role") == "splat"), None)
+    if splat_entry is None:
+        raise FileNotFoundError("Missing declared splat .ply input in submission")
+    splat_root = (inputs_dir / "splat").resolve()
+    input_ply = (splat_root / splat_entry["relativePath"]).resolve()
+    if input_ply == splat_root or splat_root not in input_ply.parents or not input_ply.is_file():
+        raise FileNotFoundError(f"Splat .ply file not found: {splat_entry['relativePath']!r}")
+
+    emit_fn(
+        {
+            "kind": "loading",
+            "phase": "refining",
+            "subphase": "refine:load",
+            "detail": f"Loading {splat_entry['relativePath']} directly into gsplat tensors",
+        }
+    )
+    cpu_params, sh_deg = load_ply_to_gsplat_params(input_ply, device="cpu")
+    initial_count = int(cpu_params["means"].shape[0])
+
+    sparse_dir = locate_sparse_model(inputs_dir / "reconstruction")
+    work_dir = output_dir / "refine_work"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    colmap_model, images_dir = undistort_colmap_to_pinhole(
+        pycolmap,
+        sparse_dir,
+        inputs_dir / "capture",
+        work_dir / "undistorted",
+        on_progress=lambda detail: emit_fn(
+            {"kind": "progress", "phase": "refining", "subphase": "refine:undistort", "detail": detail}
+        ),
+    )
+
+    frames: list[dict[str, Any]] = []
+    for img in sorted(colmap_model.images.values(), key=lambda x: x.name):
+        p = safe_image_path(images_dir, img.name)
+        if p is None:
+            continue
+        cam = colmap_model.cameras[img.camera_id]
+        with Image.open(p) as hdr:
+            w, h = hdr.size
+        fx, fy, cx, cy = camera_intrinsics(cam, w, h, strict_pinhole=True)
+        pose = img.cam_from_world() if callable(img.cam_from_world) else img.cam_from_world
+        rot = pose.rotation.matrix()
+        tr = pose.translation
+        w2c = [
+            [float(rot[0, 0]), float(rot[0, 1]), float(rot[0, 2]), float(tr[0])],
+            [float(rot[1, 0]), float(rot[1, 1]), float(rot[1, 2]), float(tr[1])],
+            [float(rot[2, 0]), float(rot[2, 1]), float(rot[2, 2]), float(tr[2])],
+            [0.0, 0.0, 0.0, 1.0],
+        ]
+        frames.append(
+            {
+                "name": img.name,
+                "path": p,
+                "width": w,
+                "height": h,
+                "fx": fx,
+                "fy": fy,
+                "cx": cx,
+                "cy": cy,
+                "worldToCamera": w2c,
+            }
+        )
+    if not frames:
+        raise RuntimeError("No capture reference frames matched the reconstruction model")
+
+    train_indices, holdout_indices = split_holdout_indices(len(frames), holdout_stride=8)
+    train_frames = [frames[i] for i in train_indices]
+    holdout_frames = [frames[i] for i in holdout_indices]
+
+    if mode == "fill_angles":
+        rounds_cands = build_fill_angles_trajectories(
+            train_frames, target_cameras, rounds=(1.0 / 3.0, 2.0 / 3.0, 1.0)
+        )
+    else:
+        rounds_cands = [
+            build_repair_candidate_cameras(
+                train_frames, surface_constraints=surface_constraints, max_candidates=24
+            )
+        ]
+
+    def _emit_vram_checkpoint(phase_label: str) -> dict[str, int]:
+        peak_bytes = get_cuda_vram_stats()["peakAllocatedBytes"]
+        clear_cuda_cache()
+        post_bytes = get_cuda_vram_stats()["allocatedBytes"]
+        emit_fn(
+            {
+                "kind": "log",
+                "phase": "refining",
+                "subphase": f"refine:vram:{phase_label}",
+                "detail": (
+                    f"VRAM after {phase_label}: peak={peak_bytes / (1024 ** 2):.1f} MiB, "
+                    f"post={post_bytes / (1024 ** 2):.1f} MiB"
+                ),
+            }
+        )
+        return {"peakAllocatedBytes": peak_bytes, "postPhaseAllocatedBytes": post_bytes}
+
+    def _warn_backoff(phase_name: str, old_r: int, new_r: int) -> None:
+        emit_fn(
+            {
+                "kind": "warning",
+                "phase": "refining",
+                "detail": f"CUDA OOM in {phase_name} at {old_r}px; backing off to {new_r}px",
+            }
+        )
+
+    def _warn_fallback(phase_name: str, res: int) -> None:
+        emit_fn(
+            {
+                "kind": "warning",
+                "phase": "refining",
+                "detail": (
+                    f"CUDA OOM in {phase_name} at {res}px; "
+                    "falling back to chunked-camera / smaller-active-region mode"
+                ),
+            }
+        )
+
+    working_res = 1600
+
+    def _eval_holdout_with_config(
+        eval_params: dict[str, Any],
+        phase_label: str,
+        start_res: int,
+        force_chunked: bool,
+    ) -> tuple[float | None, tuple[int, bool]]:
+        used_chunked = bool(force_chunked)
+
+        def _mark_fallback(res: int) -> None:
+            nonlocal used_chunked
+            used_chunked = True
+            _warn_fallback(phase_label, res)
+
+        if force_chunked:
+            val, final_res = run_with_oom_resolution_backoff(
+                lambda res: cuda_eval_holdout(eval_params, holdout_frames, sh_deg, res, chunked_camera=True),
+                initial_resolution=start_res,
+                min_resolution=512,
+                on_backoff=lambda o, n: _warn_backoff(phase_label, o, n),
+            )
+            return val, (final_res, True)
+
+        val, final_res = run_with_oom_resolution_backoff(
+            lambda res: cuda_eval_holdout(eval_params, holdout_frames, sh_deg, res, chunked_camera=False),
+            initial_resolution=start_res,
+            min_resolution=512,
+            on_backoff=lambda o, n: _warn_backoff(phase_label, o, n),
+            fallback_fn=lambda res: cuda_eval_holdout(eval_params, holdout_frames, sh_deg, res, chunked_camera=True),
+            on_fallback=_mark_fallback,
+        )
+        return val, (final_res, used_chunked)
+
+    reset_cuda_peak_memory_stats()
+    baseline_psnr, baseline_eval_cfg = _eval_holdout_with_config(
+        cpu_params, "baseline eval", working_res, False
+    )
+    working_res = baseline_eval_cfg[0]
+    _emit_vram_checkpoint("baseline_eval")
+
+    num_rounds = max(1, len(rounds_cands))
+    steps_per_round = max(1, total_steps // num_rounds)
+    plane_weight = {"conservative": 0.05, "balanced": 0.15, "aggressive": 0.30}.get(strength, 0.15)
+    global_step = 0
+    real_step_cursor = 0
+    enhanced_step_cursor = 0
+    void_fracs: list[float] = []
+    t0 = time.monotonic()
+
+    def _on_distill_progress(info: dict[str, Any]) -> None:
+        emit_fn(
+            {
+                "kind": "progress",
+                "phase": "refining",
+                "subphase": "refine:distill",
+                "detail": (
+                    f"Round {info['roundIdx'] + 1}/{info['numRounds']} step "
+                    f"{info['currentStep']}/{info['totalSteps']} · loss {info['loss']:.4f}"
+                ),
+                "current": info["currentStep"],
+                "total": info["totalSteps"],
+                "training": {
+                    "backendName": f"gsplat-refine:{info['modelId']}",
+                    "currentStep": info["currentStep"],
+                    "totalSteps": info["totalSteps"],
+                    "activeSplatCount": info["activeSplatCount"],
+                    "maxSplatCount": info["maxSplatCount"],
+                    "stepsPerSecond": info["stepsPerSecond"],
+                    "elapsedSeconds": info["elapsedSeconds"],
+                    "loss": info["loss"],
+                },
+                "gpu": query_gpu_fn(),
+            }
+        )
+
+    def _on_preview_splat(prev_path: Path, step: int) -> None:
+        emit_fn(
+            {
+                "kind": "artifact",
+                "phase": "refining",
+                "detail": f"Refine preview splat at step {step}",
+                "remoteArtifact": {
+                    "kind": "preview-splat",
+                    "label": prev_path.name,
+                    "remotePath": str(prev_path),
+                    "step": step,
+                },
+            }
+        )
+
+    def _on_preview_render(render_path: Path, step: int, cam_label: str) -> None:
+        emit_fn(
+            {
+                "kind": "artifact",
+                "phase": "refining",
+                "detail": f"Refine preview render at step {step}",
+                "remoteArtifact": {
+                    "kind": "preview-render",
+                    "label": render_path.name,
+                    "remotePath": str(render_path),
+                    "contentType": "image/jpeg",
+                    "step": step,
+                    "cameraName": cam_label,
+                },
+            }
+        )
+
+    def _phase_a(ri: int, cands: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+        nonlocal working_res
+        emit_fn(
+            {
+                "kind": "progress",
+                "phase": "refining",
+                "subphase": "refine:render",
+                "detail": f"Round {ri + 1}/{num_rounds} Phase A: rendering {len(cands)} candidate views",
+                "current": ri,
+                "total": num_rounds,
+                "gpu": query_gpu_fn(),
+            }
+        )
+        r_dir = work_dir / f"round_{ri}" / "render"
+        r_dir.mkdir(parents=True, exist_ok=True)
+        reset_cuda_peak_memory_stats()
+        (rendered_items, round_voids), working_res = run_with_oom_resolution_backoff(
+            lambda res: cuda_phase_a_render(cpu_params, cands, sh_deg, r_dir, res, chunked_camera=False),
+            initial_resolution=working_res,
+            min_resolution=512,
+            on_backoff=lambda o, n: _warn_backoff("render", o, n),
+            fallback_fn=lambda res: cuda_phase_a_render(cpu_params, cands, sh_deg, r_dir, res, chunked_camera=True),
+            on_fallback=lambda r: _warn_fallback("render", r),
+        )
+        void_fracs.extend(round_voids)
+        _emit_vram_checkpoint(f"round_{ri}_render")
+        return rendered_items
+
+    def _phase_b(ri: int, rendered_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        nonlocal working_res
+        emit_fn(
+            {
+                "kind": "progress",
+                "phase": "refining",
+                "subphase": "refine:enhance",
+                "detail": (
+                    f"Round {ri + 1}/{num_rounds} Phase B: enhancing "
+                    f"{len(rendered_items)} views with {model_id} (bf16)"
+                ),
+                "current": ri,
+                "total": num_rounds,
+                "gpu": query_gpu_fn(),
+            }
+        )
+        e_dir = work_dir / f"round_{ri}" / "enhanced"
+        e_dir.mkdir(parents=True, exist_ok=True)
+        reset_cuda_peak_memory_stats()
+        enhanced_items, working_res = run_with_oom_resolution_backoff(
+            lambda res: cuda_phase_b_enhance(
+                model_id, rendered_items, train_frames, e_dir, mode=mode, strength=strength, max_res=res, low_vram=False
+            ),
+            initial_resolution=working_res,
+            min_resolution=512,
+            on_backoff=lambda o, n: _warn_backoff("enhance", o, n),
+            fallback_fn=lambda res: cuda_phase_b_enhance(
+                model_id, rendered_items, train_frames, e_dir, mode=mode, strength=strength, max_res=res, low_vram=True
+            ),
+            on_fallback=lambda r: _warn_fallback("enhance", r),
+        )
+        _emit_vram_checkpoint(f"round_{ri}_enhance")
+        return enhanced_items
+
+    def _phase_c(ri: int, enhanced_items: list[dict[str, Any]]) -> dict[str, Any]:
+        nonlocal cpu_params, working_res, global_step, real_step_cursor, enhanced_step_cursor
+        round_steps = (total_steps - global_step) if ri == num_rounds - 1 else steps_per_round
+        reset_cuda_peak_memory_stats()
+        (updated_cpu, summary), working_res = run_with_oom_resolution_backoff(
+            lambda res: cuda_phase_c_distill(
+                cpu_params=cpu_params,
+                sh_degree=sh_deg,
+                initial_splat_count=initial_count,
+                train_frames=train_frames,
+                enhanced_records=enhanced_items,
+                round_idx=ri,
+                num_rounds=num_rounds,
+                round_steps=round_steps,
+                global_step_start=global_step,
+                total_distill_steps=total_steps,
+                anchor_weight=anchor_weight,
+                preview_interval=preview_interval,
+                surface_constraints=surface_constraints,
+                meters_per_unit=meters_per_unit,
+                strength_plane_weight=plane_weight,
+                model_id=model_id,
+                max_res=res,
+                t0=t0,
+                active_region_fallback=False,
+                real_step_start=real_step_cursor,
+                enhanced_step_start=enhanced_step_cursor,
+                preview_dir=output_dir,
+                on_progress=_on_distill_progress,
+                on_preview_splat=_on_preview_splat,
+                on_preview_render=_on_preview_render,
+            ),
+            initial_resolution=working_res,
+            min_resolution=512,
+            on_backoff=lambda o, n: _warn_backoff("distill", o, n),
+            fallback_fn=lambda res: cuda_phase_c_distill(
+                cpu_params=cpu_params,
+                sh_degree=sh_deg,
+                initial_splat_count=initial_count,
+                train_frames=train_frames,
+                enhanced_records=enhanced_items,
+                round_idx=ri,
+                num_rounds=num_rounds,
+                round_steps=round_steps,
+                global_step_start=global_step,
+                total_distill_steps=total_steps,
+                anchor_weight=anchor_weight,
+                preview_interval=preview_interval,
+                surface_constraints=surface_constraints,
+                meters_per_unit=meters_per_unit,
+                strength_plane_weight=plane_weight,
+                model_id=model_id,
+                max_res=res,
+                t0=t0,
+                active_region_fallback=True,
+                real_step_start=real_step_cursor,
+                enhanced_step_start=enhanced_step_cursor,
+                preview_dir=output_dir,
+                on_progress=_on_distill_progress,
+                on_preview_splat=_on_preview_splat,
+                on_preview_render=_on_preview_render,
+            ),
+            on_fallback=lambda r: _warn_fallback("distill", r),
+        )
+        cpu_params = updated_cpu
+        global_step += int(summary["steps"])
+        real_step_cursor += int(summary["realSteps"])
+        enhanced_step_cursor += int(summary["enhancedSteps"])
+        _emit_vram_checkpoint(f"round_{ri}_distill")
+        return summary
+
+    execute_sequential_refine_rounds(
+        rounds_candidates=rounds_cands,
+        render_phase=_phase_a,
+        enhance_phase=_phase_b,
+        distill_phase=_phase_c,
+        clear_cache=clear_cuda_cache,
+    )
+
+    def _eval_post_at(target_res: int, target_chunked: bool) -> tuple[float | None, tuple[int, bool]]:
+        start_r = min(working_res, target_res) if not target_chunked else target_res
+        return _eval_holdout_with_config(cpu_params, "post-refine eval", start_r, target_chunked)
+
+    def _reeval_baseline_at(target_res: int, target_chunked: bool) -> tuple[float | None, tuple[int, bool]]:
+        base_params, base_sh = load_ply_to_gsplat_params(input_ply, device="cpu")
+        try:
+            if base_sh != sh_deg:
+                base_sh = sh_deg
+            return _eval_holdout_with_config(base_params, "baseline re-eval", target_res, target_chunked)
+        finally:
+            del base_params
+            clear_cuda_cache()
+
+    reset_cuda_peak_memory_stats()
+    baseline_psnr, refined_psnr, final_eval_cfg = reconcile_matched_holdout_eval(
+        baseline_psnr=baseline_psnr,
+        baseline_config=baseline_eval_cfg,
+        eval_post=_eval_post_at,
+        eval_baseline_at=_reeval_baseline_at,
+        on_reeval_baseline=lambda old_cfg, new_cfg: emit_fn(
+            {
+                "kind": "log",
+                "phase": "refining",
+                "subphase": "refine:eval_reconcile",
+                "detail": (
+                    f"Re-evaluating baseline holdout PSNR at {new_cfg[0]}px "
+                    f"(chunked={new_cfg[1]}) to match post-refine eval "
+                    f"(was {old_cfg[0]}px, chunked={old_cfg[1]})"
+                ),
+            }
+        ),
+    )
+    working_res = final_eval_cfg[0]
+    _emit_vram_checkpoint("post_eval")
+
+    delta = (
+        round(refined_psnr - baseline_psnr, 2)
+        if (refined_psnr is not None and baseline_psnr is not None)
+        else None
+    )
+    mean_void = round(sum(void_fracs) / len(void_fracs), 4) if void_fracs else 0.0
+    emit_fn(
+        {
+            "kind": "eval",
+            "phase": "refining",
+            "subphase": "refine:eval",
+            "detail": (
+                f"Holdout eval: {refined_psnr} dB (delta {delta:+.2f} dB)"
+                if delta is not None
+                else f"Refine completed ({mode})"
+            ),
+            "eval": {
+                "mode": mode,
+                "model": model_id,
+                "baselineHoldoutPsnr": baseline_psnr,
+                "refinedHoldoutPsnr": refined_psnr,
+                "psnrDeltaDb": delta,
+                "meanVoidFraction": mean_void,
+            },
+        }
+    )
+
+    final_ply = output_dir / f"{final_ply_prefix}_{mode}_{global_step}.ply"
+    final_count = save_gsplat_params_to_ply(final_ply, cpu_params, sh_deg)
+    emit_fn(
+        {
+            "kind": "artifact",
+            "phase": "exporting",
+            "detail": "Final refined PLY ready",
+            "remoteArtifact": {
+                "kind": "splat-ply",
+                "label": final_ply.name,
+                "remotePath": str(final_ply),
+                "step": global_step,
+                "psnr": refined_psnr,
+            },
+        }
+    )
+    emit_fn(
+        {
+            "kind": "finished",
+            "phase": "completed",
+            "detail": (
+                f"Refined {final_count} splats ({mode} via {model_id}, {global_step} steps) "
+                f"on {runtime_label} GPU"
+            ),
+        }
+    )
+    return {
+        "splatCount": final_count,
+        "steps": global_step,
+        "finalPly": final_ply,
+        "baselineHoldoutPsnr": baseline_psnr,
+        "refinedHoldoutPsnr": refined_psnr,
+        "psnrDeltaDb": delta,
+        "meanVoidFraction": mean_void,
+    }
+
+
+def run_job_dir(
+    *,
+    job_dir: Path,
+    output_dir: Path,
+    events_file: Path | None = None,
+    done_file: Path | None = None,
+    install_missing: bool = False,
+    supported_refine_models: Collection[str] | None = None,
+    runtime_label: str = "GPU",
+    train_ply_prefix: str = "gsplat",
+    refine_ply_prefix: str = "refined",
+) -> int:
+    """Execute one job directory (`submission.json` + inputs) and emit NDJSON events."""
+    events_path = events_file if events_file is not None else (output_dir / "events.jsonl")
+    writer = EventWriter(events_path=events_path)
+    ensure_fn: Callable[[Sequence[str]], None] | None = (
+        (lambda pkgs: ensure_packages(pkgs, emit_fn=writer.emit)) if install_missing else None
+    )
+
+    exit_code = 0
+    try:
+        sub_path = job_dir / "submission.json"
+        if not sub_path.is_file():
+            raise FileNotFoundError(f"Missing submission.json in job directory: {job_dir}")
+        submission = json.loads(sub_path.read_text(encoding="utf-8"))
+        stage = submission.get("stage")
+        inputs_dir = resolve_inputs_root(job_dir)
+
+        if stage == "reconstruct":
+            run_reconstruct_job(
+                submission,
+                inputs_dir=inputs_dir,
+                output_dir=output_dir,
+                emit_fn=writer.emit,
+                ensure_packages_fn=ensure_fn,
+            )
+        elif stage == "train":
+            run_train_job(
+                submission,
+                inputs_dir=inputs_dir,
+                output_dir=output_dir,
+                emit_fn=writer.emit,
+                ensure_packages_fn=ensure_fn,
+                final_ply_prefix=train_ply_prefix,
+                finished_detail_suffix=f"on {runtime_label} GPU",
+            )
+        elif stage == "refine":
+            run_refine_job(
+                submission,
+                inputs_dir=inputs_dir,
+                output_dir=output_dir,
+                emit_fn=writer.emit,
+                ensure_packages_fn=ensure_fn,
+                supported_models=supported_refine_models,
+                runtime_label=runtime_label,
+                final_ply_prefix=refine_ply_prefix,
+            )
+        else:
+            raise ValueError(f"Unsupported job stage: {stage!r}")
+    except Exception as exc:
+        safe_detail = redact_secrets(str(exc))
+        safe_tb = redact_secrets(traceback.format_exc())
+        writer.emit({"kind": "failed", "phase": "failed", "detail": safe_detail})
+        sys.stderr.write(safe_tb)
+        sys.stderr.flush()
+        exit_code = 1
+    finally:
+        if done_file is not None:
+            done_file.parent.mkdir(parents=True, exist_ok=True)
+            done_file.write_text("1", encoding="utf-8")
+    return exit_code
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="splat-gpu-kernels",
+        description="Stateless Python GPU compute kernels for 3DGS reconstruct, train, and refine stages.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    run_p = sub.add_parser("run", help="Run a job directory containing submission.json and emit NDJSON events.")
+    run_p.add_argument("--job-dir", required=True, type=Path, help="Directory containing submission.json and role inputs.")
+    run_p.add_argument("--output-dir", required=True, type=Path, help="Directory for produced artifacts and work files.")
+    run_p.add_argument(
+        "--events-file",
+        "--events-out",
+        dest="events_file",
+        type=Path,
+        default=None,
+        help="Path to NDJSON events file (default: <output-dir>/events.jsonl).",
+    )
+    run_p.add_argument(
+        "--done-file",
+        type=Path,
+        default=None,
+        help="Optional sentinel file touched on completion (e.g. DONE).",
+    )
+    run_p.add_argument(
+        "--install-missing",
+        action="store_true",
+        help="Auto-install missing runtime Python packages (with prebuilt AOT CUDA gsplat wheel manifest).",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.command == "run":
+        code = run_job_dir(
+            job_dir=args.job_dir,
+            output_dir=args.output_dir,
+            events_file=args.events_file,
+            done_file=args.done_file,
+            install_missing=bool(args.install_missing),
+        )
+        return code
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
