@@ -29,9 +29,10 @@ dev = [
 [project.scripts]
 splat-compute-worker = "splat_compute_worker.cli:main_worker"
 splats-colab-bridge = "splat_compute_worker.cli:main_colab_bridge"
+splat-gpu-kernels = "splat_gpu_kernels.cli:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/splat_compute_worker"]
+packages = ["src/splat_compute_worker", "src/splat_gpu_kernels"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
