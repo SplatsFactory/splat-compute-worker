@@ -45,13 +45,13 @@ Always front non-loopback workers with HTTPS/TLS (`--tls-cert` / `--tls-key`, Ta
 
 ### 2. Native Rust `splat-worker` (Linux & Windows NVIDIA Hosts)
 
-Prebuilt `splat-worker-linux-x86_64.tar.gz` and `splat-worker-windows-x86_64.zip` binaries (built with `--features nvml` and Win32 Job Objects on Windows) are published on [GitHub Releases](https://github.com/SplatsFactory/splat-compute-worker/releases) alongside `SHA256SUMS.txt`.
+No Linux or Windows builds have been published yet, so build `splat-worker` from source for now.
 
 - **Windows NVIDIA PC (PowerShell / NSSM / Task Scheduler / Tailscale HTTPS):** follow the dedicated [Windows Headless GPU Setup Guide](docs/windows-headless-gpu.md).
-- **Linux host (from source or release binary):**
+- **Linux host:**
 
 ```bash
-# Optional: build from source with NVML telemetry
+# Build with NVML telemetry, then put rust/target/release/splat-worker on your PATH
 cargo build --release --locked --manifest-path rust/Cargo.toml --bin splat-worker --features splat-worker/nvml
 
 # Install uv-locked Python CUDA kernels into a local venv
@@ -83,7 +83,7 @@ python3 scripts/build_colab_payload.py --out dist/splat-colab-payload.pyz
 (cd dist && sha256sum -c splat-colab-payload.pyz.sha256)
 ```
 
-Release tags (`v*`) automatically publish `splat-colab-payload.pyz` and `splat-colab-payload.pyz.sha256` alongside the Linux and Windows `splat-worker` archives.
+No `v*` release has been tagged yet. When one is, the release workflow publishes `splat-colab-payload.pyz`, its checksum, and the Linux and Windows `splat-worker` archives.
 
 ### 4. Local Mock Worker (UI & Protocol Testing Without a GPU)
 

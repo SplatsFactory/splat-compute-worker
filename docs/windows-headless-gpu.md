@@ -14,29 +14,19 @@ Run native `splat-worker.exe` on a Windows 10/11 NVIDIA PC so **Splats Factory**
 
 ## 1. Install `splat-worker.exe`
 
-Download the latest `splat-worker-windows-x86_64.zip` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/SplatsFactory/splat-compute-worker/releases) into `C:\splat-worker`:
+No Windows build has been published yet, so build it from source. Install [Git](https://git-scm.com/download/win) and [Rust](https://rustup.rs) with the MSVC toolchain, then run:
 
 ```powershell
 $InstallDir = "C:\splat-worker"
 New-Item -ItemType Directory -Force -Path $InstallDir, "$InstallDir\data", "$InstallDir\logs" | Out-Null
 
-# Replace <TAG> with a release tag such as v0.1.0
-$Tag = "<TAG>"
-$BaseUrl = "https://github.com/SplatsFactory/splat-compute-worker/releases/download/$Tag"
+git clone https://github.com/SplatsFactory/splat-compute-worker.git "$InstallDir\repo"
+cd "$InstallDir\repo"
+cargo build --release --locked --manifest-path rust/Cargo.toml --bin splat-worker --features splat-worker/nvml
 
-Invoke-WebRequest "$BaseUrl/splat-worker-windows-x86_64.zip" -OutFile "$InstallDir\splat-worker-windows-x86_64.zip"
-Invoke-WebRequest "$BaseUrl/SHA256SUMS.txt" -OutFile "$InstallDir\SHA256SUMS.txt"
-
-# Verify SHA-256 against SHA256SUMS.txt
-$Actual = (Get-FileHash "$InstallDir\splat-worker-windows-x86_64.zip" -Algorithm SHA256).Hash.ToLower()
-$Expected = (Select-String -Path "$InstallDir\SHA256SUMS.txt" -Pattern "splat-worker-windows-x86_64\.zip").Line.Split()[0].ToLower()
-if ($Actual -ne $Expected) { throw "SHA-256 mismatch: $Actual != $Expected" }
-
-Expand-Archive -Path "$InstallDir\splat-worker-windows-x86_64.zip" -DestinationPath $InstallDir -Force
+Copy-Item rust\target\release\splat-worker.exe $InstallDir
 & "$InstallDir\splat-worker.exe" --version
 ```
-
-*(To build from source instead: install Rust with the MSVC toolchain and run `cargo build --release --locked --manifest-path rust/Cargo.toml --bin splat-worker --features splat-worker/nvml`.)*
 
 ---
 
@@ -50,8 +40,7 @@ Supports `reconstruct` (`pycolmap-cuda12`), `train` (`gsplat` MCMC), and optiona
 # Install uv if not already installed
 powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
 
-# Clone the repo into C:\splat-worker\src-repo (or install directly from git)
-git clone https://github.com/SplatsFactory/splat-compute-worker.git C:\splat-worker\repo
+# From the clone made in step 1
 cd C:\splat-worker\repo
 
 # Create a dedicated Python 3.12 venv and install PyTorch CUDA + splat-gpu-kernels
