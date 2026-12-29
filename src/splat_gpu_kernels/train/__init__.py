@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .gsplat_trainer import prepare_training_frames, run_gsplat_training
+from .gsplat_trainer import compute_knn_initial_scales, prepare_training_frames, run_gsplat_training
 from .preview_ply import (
     SH0_PLY_HEADER_TEMPLATE,
     SH_C0,
@@ -15,6 +15,7 @@ from .preview_ply import (
 __all__ = [
     "SH_C0",
     "SH0_PLY_HEADER_TEMPLATE",
+    "compute_knn_initial_scales",
     "export_compact_gsplat_preview_ply",
     "prepare_training_frames",
     "rgb_to_sh0",
