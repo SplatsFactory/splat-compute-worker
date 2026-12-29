@@ -1573,93 +1573,19 @@ async fn test_kernel_cancel_terminates_grandchild_process() {
 #[tokio::test]
 async fn test_tls_https_health_endpoint() {
     let tmp = TempDir::new().unwrap();
-    let ca_cert = tmp.path().join("ca.pem");
-    let ca_key = tmp.path().join("ca.key");
-    let csr_path = tmp.path().join("leaf.csr");
-    let ext_path = tmp.path().join("leaf.ext");
     let cert_path = tmp.path().join("cert.pem");
     let key_path = tmp.path().join("key.pem");
 
-    // Generate an ephemeral local test CA + end-entity leaf cert for `localhost` via openssl.
-    let ca_gen = StdCommand::new("openssl")
-        .args([
-            "req",
-            "-x509",
-            "-newkey",
-            "ec",
-            "-pkeyopt",
-            "ec_paramgen_curve:prime256v1",
-            "-keyout",
-            ca_key.to_str().unwrap(),
-            "-out",
-            ca_cert.to_str().unwrap(),
-            "-days",
-            "1",
-            "-nodes",
-            "-subj",
-            "/CN=Test Local CA",
-            "-addext",
-            "basicConstraints=critical,CA:TRUE",
-            "-addext",
-            "keyUsage=critical,keyCertSign,cRLSign",
-        ])
-        .output();
-    let Ok(out) = ca_gen else {
-        return;
-    };
-    if !out.status.success() {
-        return;
-    }
-
-    let csr_gen = StdCommand::new("openssl")
-        .args([
-            "req",
-            "-newkey",
-            "ec",
-            "-pkeyopt",
-            "ec_paramgen_curve:prime256v1",
-            "-keyout",
-            key_path.to_str().unwrap(),
-            "-out",
-            csr_path.to_str().unwrap(),
-            "-nodes",
-            "-subj",
-            "/CN=localhost",
-        ])
-        .output()
-        .unwrap();
-    assert!(csr_gen.status.success());
-
-    fs::write(
-        &ext_path,
-        "basicConstraints=critical,CA:FALSE\n\
-         keyUsage=critical,digitalSignature\n\
-         extendedKeyUsage=serverAuth\n\
-         subjectAltName=DNS:localhost,IP:127.0.0.1\n",
-    )
+    // Generate an ephemeral local self-signed cert in pure Rust (works identically on Linux, macOS, and Windows).
+    let certified = rcgen::generate_simple_self_signed(vec![
+        "localhost".to_string(),
+        "127.0.0.1".to_string(),
+    ])
     .unwrap();
-
-    let sign_out = StdCommand::new("openssl")
-        .args([
-            "x509",
-            "-req",
-            "-in",
-            csr_path.to_str().unwrap(),
-            "-CA",
-            ca_cert.to_str().unwrap(),
-            "-CAkey",
-            ca_key.to_str().unwrap(),
-            "-CAcreateserial",
-            "-out",
-            cert_path.to_str().unwrap(),
-            "-days",
-            "1",
-            "-extfile",
-            ext_path.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(sign_out.status.success());
+    let cert_pem = certified.cert.pem();
+    let key_pem = certified.key_pair.serialize_pem();
+    fs::write(&cert_path, &cert_pem).unwrap();
+    fs::write(&key_path, &key_pem).unwrap();
 
     let data_dir = tmp.path().join("tls-data");
     let store = Arc::new(JobStore::open_default(&data_dir).unwrap());
@@ -1673,7 +1599,7 @@ async fn test_tls_https_health_endpoint() {
             bearer_token: Some("tls-token".to_string()),
             worker_id: Some("worker-tls".to_string()),
             heartbeat_interval: Duration::from_secs(5),
-            tls_cert: Some(cert_path),
+            tls_cert: Some(cert_path.clone()),
             tls_key: Some(key_path),
             log_path: None,
         },
@@ -1693,14 +1619,14 @@ async fn test_tls_https_health_endpoint() {
             .await;
     });
 
-    // Connect with tokio-rustls trusting our ephemeral local test CA.
+    // Connect with tokio-rustls trusting our ephemeral local self-signed cert.
     let mut root_store = rustls::RootCertStore::empty();
-    let mut cert_reader = std::io::BufReader::new(fs::File::open(&ca_cert).unwrap());
+    let mut cert_reader = std::io::BufReader::new(fs::File::open(&cert_path).unwrap());
     for cert in rustls_pemfile::certs(&mut cert_reader) {
         root_store.add(cert.unwrap()).unwrap();
     }
     let client_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls_rustcrypto::provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()
