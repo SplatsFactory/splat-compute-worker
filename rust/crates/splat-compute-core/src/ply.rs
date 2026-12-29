@@ -322,11 +322,12 @@ pub fn parse_ply_header_bytes(
 /// Fast zero-allocation little-endian float32 finiteness scan over an aligned or unaligned byte slice.
 #[inline]
 pub fn check_float32_buffer_finite(buf: &[u8]) -> bool {
-    if !buf.len().is_multiple_of(4) {
+    let (chunks, remainder) = buf.as_chunks::<4>();
+    if !remainder.is_empty() {
         return false;
     }
-    for chunk in buf.chunks_exact(4) {
-        let bits = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for &chunk in chunks {
+        let bits = u32::from_le_bytes(chunk);
         // IEEE-754 float32 is NaN or +/-Inf iff all 8 exponent bits (0x7F80_0000) are set.
         if (bits & 0x7F80_0000) == 0x7F80_0000 {
             return false;
