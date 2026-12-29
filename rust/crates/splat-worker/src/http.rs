@@ -1,4 +1,4 @@
-//! Axum + Hyper HTTP/1.1 & HTTP/2 server (with optional pure-Rust `rustls` TLS)
+//! Axum + Hyper HTTP/1.1 & HTTP/2 server (with optional `rustls` TLS)
 //! implementing Splats Compute HTTP v1 verbatim.
 
 use std::collections::HashMap;
@@ -1015,7 +1015,7 @@ async fn handle_not_found(State(state): State<Arc<AppState>>, req: Request) -> R
 }
 
 // ---------------------------------------------------------------------------
-// Server Binding & TLS (`rustls` + pure-Rust `rustls-rustcrypto`)
+// Server Binding & TLS (`rustls` + `aws-lc-rs`)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -1052,7 +1052,7 @@ pub fn load_tls_acceptor(cert_path: &Path, key_path: &Path) -> Result<TlsAccepto
             ServerError::Tls("TLS key file contains no PEM private key".to_string())
         })?;
 
-    let provider = Arc::new(rustls_rustcrypto::provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| ServerError::Tls(format!("TLS protocol setup failed: {e}")))?

@@ -33,7 +33,6 @@ libloading = { workspace = true, optional = true }
 rand.workspace = true
 rustls.workspace = true
 rustls-pemfile.workspace = true
-rustls-rustcrypto.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -57,4 +56,5 @@ libc.workspace = true
 windows-sys.workspace = true
 
 [dev-dependencies]
+rcgen.workspace = true
 tempfile.workspace = true
