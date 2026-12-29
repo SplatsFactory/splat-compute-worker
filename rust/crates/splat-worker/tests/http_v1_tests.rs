@@ -25,9 +25,10 @@ use splat_compute_core::store::JobStore;
 
 use splat_worker::gpu::parse_nvidia_smi_csv;
 use splat_worker::http::{BoundServer, RotatingJsonlLogger, ServerConfig};
-use splat_worker::runners::{
-    JobRunner, KernelSubprocessRunner, MockRunner, NativeCliConfig, NativeCliRunner,
-};
+use splat_worker::runners::{JobRunner, MockRunner};
+#[cfg(unix)]
+use splat_worker::runners::{KernelSubprocessRunner, NativeCliConfig, NativeCliRunner};
+#[cfg(unix)]
 use splat_worker::supervisor::SupervisedChild;
 
 struct TestServer {
@@ -280,7 +281,7 @@ async fn test_health_status_auth_framing_and_log_hygiene() {
     for (req_raw, expected_status, expected_err) in [
         (
             format!(
-                "POST /v1/jobs HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+                "POST /v1/jobs HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
                 srv.addr, srv.token
             ),
             "400",
@@ -288,7 +289,7 @@ async fn test_health_status_auth_framing_and_log_hygiene() {
         ),
         (
             format!(
-                "GET /v1/health HTTP/1.1\r\nHost: {}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+                "GET /v1/health HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
                 srv.addr
             ),
             "400",
@@ -296,7 +297,7 @@ async fn test_health_status_auth_framing_and_log_hygiene() {
         ),
         (
             format!(
-                "POST /v1/jobs HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n",
+                "POST /v1/jobs HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
                 srv.addr,
                 srv.token,
                 1024 * 1024 + 1
@@ -306,7 +307,7 @@ async fn test_health_status_auth_framing_and_log_hygiene() {
         ),
         (
             format!(
-                "PUT /v1/jobs/any-job/files HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n",
+                "PUT /v1/jobs/any-job/files HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
                 srv.addr,
                 srv.token,
                 8 * 1024 * 1024 + 1
@@ -317,9 +318,16 @@ async fn test_health_status_auth_framing_and_log_hygiene() {
     ] {
         let mut tcp = TcpStream::connect(srv.addr).await.unwrap();
         tcp.write_all(req_raw.as_bytes()).await.unwrap();
-        let _ = tcp.shutdown().await;
+        tcp.flush().await.unwrap();
         let mut resp = Vec::new();
-        let _ = tcp.read_to_end(&mut resp).await;
+        let mut buf = [0u8; 4096];
+        loop {
+            match tcp.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => resp.extend_from_slice(&buf[..n]),
+                Err(_) => break,
+            }
+        }
         let resp_str = String::from_utf8_lossy(&resp);
         assert!(
             resp_str.lines().next().unwrap_or("").contains(expected_status),
@@ -341,7 +349,14 @@ async fn test_health_status_auth_framing_and_log_hygiene() {
         tcp.write_all(req_raw.as_bytes()).await.unwrap();
         let _ = tcp.shutdown().await;
         let mut resp = Vec::new();
-        let _ = tcp.read_to_end(&mut resp).await;
+        let mut buf = [0u8; 4096];
+        loop {
+            match tcp.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => resp.extend_from_slice(&buf[..n]),
+                Err(_) => break,
+            }
+        }
         let resp_str = String::from_utf8_lossy(&resp);
         assert!(resp_str.lines().next().unwrap_or("").contains("400"));
         assert!(resp_str.contains("incompleteBody"));

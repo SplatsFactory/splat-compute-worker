@@ -12,10 +12,12 @@ use splat_compute_core::ply::{
     parse_ply_header, tag_ply_copy, validate_splat_ply_file, validate_splat_ply_file_with_limits,
 };
 use splat_compute_core::preview::write_sparse_points_as_splat_ply;
+#[cfg(unix)]
+use splat_compute_core::protocol::safe_resolve_under;
 use splat_compute_core::protocol::{
     is_loopback_host, normalize_camera_model_name, redact_secrets, redact_secrets_in_json,
-    safe_resolve_under, sha256_bytes, validate_job_submission, validate_relative_path,
-    validate_rigid_w2c_matrix, JobState, DEFAULT_MAX_SPLAT_FILE_BYTES,
+    sha256_bytes, validate_job_submission, validate_relative_path, validate_rigid_w2c_matrix,
+    JobState, DEFAULT_MAX_SPLAT_FILE_BYTES,
 };
 use splat_compute_core::store::{
     ChunkUploadParams, DataDirLock, JobQuery, JobStore, JobStoreOptions, StoreError,

@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  python-contract-tests:
+    name: Python contract & payload tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Run Python contract & unit test suite
+        run: uv run --extra dev pytest -q
+
+      - name: Build Colab .pyz payload and verify SHA-256
+        run: |
+          python3 scripts/build_colab_payload.py --out dist/splat-colab-payload.pyz
+          (cd dist && sha256sum -c splat-colab-payload.pyz.sha256)
+
+  rust-linux-tests:
+    name: Rust tests & clippy (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+
+      - name: Run Rust test suite (default and nvml)
+        run: |
+          cargo test --manifest-path rust/Cargo.toml --locked
+          cargo test --manifest-path rust/Cargo.toml --locked --features splat-worker/nvml
+
+      - name: Run Clippy lints (default and nvml)
+        run: |
+          cargo clippy --manifest-path rust/Cargo.toml --locked --all-targets -- -D warnings
+          cargo clippy --manifest-path rust/Cargo.toml --locked --all-targets --features splat-worker/nvml -- -D warnings
+
+  rust-windows-tests:
+    name: Rust tests & clippy (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+
+      - name: Run Rust test suite on Windows (default and nvml)
+        shell: pwsh
+        run: |
+          cargo test --manifest-path rust/Cargo.toml --locked
+          cargo test --manifest-path rust/Cargo.toml --locked --features splat-worker/nvml
+
+      - name: Run Clippy lints on Windows (default and nvml)
+        shell: pwsh
+        run: |
+          cargo clippy --manifest-path rust/Cargo.toml --locked --all-targets -- -D warnings
+          cargo clippy --manifest-path rust/Cargo.toml --locked --all-targets --features splat-worker/nvml -- -D warnings
