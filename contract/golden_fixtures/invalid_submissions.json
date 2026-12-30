@@ -848,5 +848,112 @@
         }
       ]
     }
+  },
+  {
+    "name": "repair_region_without_cameras",
+    "expectedErrorCode": "invalidSubmission",
+    "payload": {
+      "stage": "refine",
+      "attemptId": "attempt-invalid-28",
+      "sourceCaptureId": "capture-invalid-28",
+      "refineConfig": {
+        "mode": "repair_artifacts",
+        "model": "mock",
+        "strength": "balanced",
+        "distillSteps": 1000,
+        "targetCameras": [],
+        "repairRegion": [{ "center": [0.0, 0.0, 3.0], "radius": 0.2 }]
+      },
+      "files": [
+        {
+          "role": "splat",
+          "relativePath": "parent.ply",
+          "byteCount": 4096,
+          "sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        }
+      ]
+    }
+  },
+  {
+    "name": "repair_region_in_another_mode",
+    "expectedErrorCode": "invalidSubmission",
+    "payload": {
+      "stage": "refine",
+      "attemptId": "attempt-invalid-29",
+      "sourceCaptureId": "capture-invalid-29",
+      "refineConfig": {
+        "mode": "water_reflective",
+        "model": "mock",
+        "strength": "balanced",
+        "distillSteps": 1000,
+        "targetCameras": [
+          {
+            "id": "brush-1",
+            "worldToCamera": [
+              [1.0, 0.0, 0.0, 0.0],
+              [0.0, 1.0, 0.0, 0.0],
+              [0.0, 0.0, 1.0, 0.0],
+              [0.0, 0.0, 0.0, 1.0]
+            ],
+            "width": 1280,
+            "height": 720,
+            "fx": 1000.0,
+            "fy": 1000.0,
+            "cx": 640.0,
+            "cy": 360.0
+          }
+        ],
+        "repairRegion": [{ "center": [0.0, 0.0, 3.0], "radius": 0.2 }]
+      },
+      "files": [
+        {
+          "role": "splat",
+          "relativePath": "parent.ply",
+          "byteCount": 4096,
+          "sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        }
+      ]
+    }
+  },
+  {
+    "name": "repair_region_with_empty_ball",
+    "expectedErrorCode": "invalidSubmission",
+    "payload": {
+      "stage": "refine",
+      "attemptId": "attempt-invalid-30",
+      "sourceCaptureId": "capture-invalid-30",
+      "refineConfig": {
+        "mode": "repair_artifacts",
+        "model": "mock",
+        "strength": "balanced",
+        "distillSteps": 1000,
+        "targetCameras": [
+          {
+            "id": "brush-1",
+            "worldToCamera": [
+              [1.0, 0.0, 0.0, 0.0],
+              [0.0, 1.0, 0.0, 0.0],
+              [0.0, 0.0, 1.0, 0.0],
+              [0.0, 0.0, 0.0, 1.0]
+            ],
+            "width": 1280,
+            "height": 720,
+            "fx": 1000.0,
+            "fy": 1000.0,
+            "cx": 640.0,
+            "cy": 360.0
+          }
+        ],
+        "repairRegion": [{ "center": [0.0, 0.0, 3.0], "radius": 0.0 }]
+      },
+      "files": [
+        {
+          "role": "splat",
+          "relativePath": "parent.ply",
+          "byteCount": 4096,
+          "sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+        }
+      ]
+    }
   }
 ]

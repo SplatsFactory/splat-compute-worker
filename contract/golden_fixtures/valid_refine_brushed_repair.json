@@ -1,0 +1,96 @@
+{
+  "jobId": "job-refine-brush-0001",
+  "stage": "refine",
+  "attemptId": "attempt-refine-brush-01",
+  "sourceCaptureId": "capture-courtyard-01",
+  "componentId": null,
+  "captureSessionId": "session-courtyard-01",
+  "runsProductLoop": false,
+  "reuseCachedCapture": true,
+  "refineConfig": {
+    "mode": "repair_artifacts",
+    "model": "difix_ref",
+    "strength": "balanced",
+    "distillSteps": 1500,
+    "anchorRealViewWeight": 0.75,
+    "previewIntervalSteps": 300,
+    "coordinateSpace": "parent-ply-v1",
+    "metersPerSourceUnit": null,
+    "surfaceConstraints": [],
+    "targetCameras": [
+      {
+        "id": "brush-1",
+        "worldToCamera": [
+          [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.0,
+            1.0,
+            0.0,
+            -0.5
+          ],
+          [
+            0.0,
+            0.0,
+            1.0,
+            -3.0
+          ],
+          [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ]
+        ],
+        "width": 1280,
+        "height": 720,
+        "fx": 1000.0,
+        "fy": 1000.0,
+        "cx": 640.0,
+        "cy": 360.0
+      }
+    ],
+    "repairRegion": [
+      {
+        "center": [
+          0.1,
+          0.4,
+          3.0
+        ],
+        "radius": 0.12
+      },
+      {
+        "center": [
+          0.2,
+          0.4,
+          3.05
+        ],
+        "radius": 0.12
+      }
+    ]
+  },
+  "files": [
+    {
+      "role": "splat",
+      "relativePath": "parent.ply",
+      "byteCount": 2097152,
+      "sha256": "5555555555555555555555555555555555555555555555555555555555555555"
+    },
+    {
+      "role": "capture",
+      "relativePath": "selected_00001.jpg",
+      "byteCount": 412890,
+      "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+    },
+    {
+      "role": "reconstruction",
+      "relativePath": "reconstruction-bundle.tar",
+      "byteCount": 262144,
+      "sha256": "3333333333333333333333333333333333333333333333333333333333333333"
+    }
+  ]
+}

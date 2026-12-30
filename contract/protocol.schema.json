@@ -627,6 +627,26 @@
             },
             { "type": "null" }
           ]
+        },
+        "repairRegion": {
+          "description": "What was brushed for repair, as balls in the splat's own PLY coordinates. Absent means the whole splat.",
+          "oneOf": [
+            {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 2000,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["center", "radius"],
+                "properties": {
+                  "center": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } },
+                  "radius": { "type": "number", "exclusiveMinimum": 0 }
+                }
+              }
+            },
+            { "type": "null" }
+          ]
         }
       },
       "allOf": [
@@ -641,6 +661,19 @@
             "required": ["metersPerSourceUnit"],
             "properties": {
               "metersPerSourceUnit": { "type": "number", "exclusiveMinimum": 0 }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "repairRegion": { "type": "array" } },
+            "required": ["repairRegion"]
+          },
+          "then": {
+            "required": ["targetCameras"],
+            "properties": {
+              "mode": { "const": "repair_artifacts" },
+              "targetCameras": { "type": "array", "minItems": 1 }
             }
           }
         },

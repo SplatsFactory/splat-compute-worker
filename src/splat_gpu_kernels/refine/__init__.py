@@ -25,9 +25,11 @@ from .enhancers import (
     register_enhancer,
 )
 from .geometry import (
+    build_brush_cameras,
     build_fill_angles_trajectories,
     build_repair_candidate_cameras,
     camera_center_from_w2c,
+    cameras_seeing_region,
     compute_alpha_void_fraction,
     compute_surface_obb_plane_loss,
     find_nearest_camera_index,
@@ -43,6 +45,7 @@ from .geometry import (
     validate_rigid_w2c_matrix,
     w2c_from_rotation_and_center,
 )
+from .layer import cuda_train_repair_layer, merge_layer
 from .pipeline import (
     clear_cuda_cache,
     execute_sequential_refine_rounds,

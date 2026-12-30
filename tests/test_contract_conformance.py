@@ -299,6 +299,7 @@ def test_protocol_schema_integrity_and_required_defs():
         ("valid_train_gsplat.json", "JobSubmission"),
         ("valid_refine_water_reflective.json", "JobSubmission"),
         ("valid_refine_fill_angles.json", "JobSubmission"),
+        ("valid_refine_brushed_repair.json", "JobSubmission"),
         ("valid_job_created.json", "JobCreatedResponse"),
         ("valid_job_status.json", "JobStatusResponse"),
         ("valid_kernel_job_input.json", "KernelJobInput"),
