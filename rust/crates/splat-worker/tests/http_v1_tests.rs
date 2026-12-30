@@ -774,21 +774,13 @@ async fn test_full_pipeline_chunked_upload_sse_replay_range_and_refine() {
             "attemptId": "attempt-farm",
             "sourceCaptureId": "capture-farm",
             "refineConfig": {
-                "mode": "water_reflective",
+                "mode": "repair_artifacts",
                 "model": "mock",
                 "strength": "balanced",
                 "distillSteps": 100,
                 "anchorRealViewWeight": 0.7,
                 "previewIntervalSteps": 50,
                 "coordinateSpace": "parent-ply-v1",
-                "metersPerSourceUnit": 1.0,
-                "surfaceConstraints": [{
-                    "kind": "water",
-                    "center": [0.0, 0.0, 0.0],
-                    "rotationXYZW": [0.0, 0.0, 0.0, 1.0],
-                    "halfExtentsXZ": [2.0, 3.0],
-                    "thicknessMeters": 0.25
-                }],
                 "targetCameras": []
             },
             "files": [

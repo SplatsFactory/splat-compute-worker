@@ -159,9 +159,9 @@
     "stage": "refine",
     "phase": "refining",
     "subphase": "refine:eval",
-    "detail": "Holdout eval: 26.42 dB (+0.34 dB vs baseline, mode=water_reflective)",
+    "detail": "Holdout eval: 26.42 dB (+0.34 dB vs baseline, mode=repair_artifacts)",
     "eval": {
-      "mode": "water_reflective",
+      "mode": "repair_artifacts",
       "model": "difix_ref",
       "baselineHoldoutPsnr": 26.08,
       "refinedHoldoutPsnr": 26.42,
@@ -175,16 +175,16 @@
     "kind": "finished",
     "stage": "refine",
     "phase": "completed",
-    "detail": "Refined 420000 splats (water_reflective via difix_ref, 1500 steps)",
+    "detail": "Refined 420000 splats (repair_artifacts via difix_ref, 1500 steps)",
     "result": {
       "status": "succeeded",
-      "message": "Refined 420000 splats (water_reflective via difix_ref, 1500 steps)",
+      "message": "Refined 420000 splats (repair_artifacts via difix_ref, 1500 steps)",
       "artifacts": [
         {
           "id": "splat-ply-final",
           "kind": "splat-ply",
-          "label": "refined_water_reflective_1500.ply",
-          "relativePath": "refined_water_reflective_1500.ply",
+          "label": "refined_repair_artifacts_1500.ply",
+          "relativePath": "refined_repair_artifacts_1500.ply",
           "byteCount": 24117248,
           "sha256": "8888888888888888888888888888888888888888888888888888888888888888",
           "contentType": "application/octet-stream",

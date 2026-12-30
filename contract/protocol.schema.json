@@ -167,12 +167,7 @@
     },
     "RefineMode": {
       "type": "string",
-      "enum": [
-        "repair_artifacts",
-        "water_reflective",
-        "fill_angles",
-        "sky_outpaint"
-      ]
+      "enum": ["repair_artifacts"]
     },
     "RefineModelId": {
       "type": "string",
@@ -189,10 +184,6 @@
     "CoordinateSpace": {
       "type": "string",
       "enum": ["parent-ply-v1"]
-    },
-    "SurfaceConstraintKind": {
-      "type": "string",
-      "enum": ["water", "glass"]
     },
     "CameraGrouping": {
       "type": "string",
@@ -498,44 +489,6 @@
         "attemptID": { "type": ["string", "null"] }
       }
     },
-    "SurfaceConstraint": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "kind",
-        "center",
-        "rotationXYZW",
-        "halfExtentsXZ",
-        "thicknessMeters"
-      ],
-      "description": "Finite oriented bounding box (OBB) constraint for water or glass surfaces. rotationXYZW must be a normalized unit quaternion (|norm - 1| <= 1e-3).",
-      "properties": {
-        "kind": { "$ref": "#/$defs/SurfaceConstraintKind" },
-        "center": {
-          "type": "array",
-          "minItems": 3,
-          "maxItems": 3,
-          "items": { "type": "number" }
-        },
-        "rotationXYZW": {
-          "type": "array",
-          "minItems": 4,
-          "maxItems": 4,
-          "items": { "type": "number" }
-        },
-        "halfExtentsXZ": {
-          "type": "array",
-          "minItems": 2,
-          "maxItems": 2,
-          "items": { "type": "number", "exclusiveMinimum": 0 }
-        },
-        "thicknessMeters": {
-          "type": "number",
-          "exclusiveMinimum": 0,
-          "maximum": 100
-        }
-      }
-    },
     "WorldToCameraMatrix": {
       "description": "Row-major 4x4 rigid OpenCV worldToCamera matrix (nested 4x4 or flat 16 floats). Semantic invariants: upper-left 3x3 R is orthonormal (|R^T R - I| <= 1e-3) with det(R) = +1 (|det - 1| <= 1e-3), and bottom row is [0, 0, 0, 1] (tol 1e-5).",
       "oneOf": [
@@ -602,21 +555,11 @@
           "maximum": 20000
         },
         "coordinateSpace": { "$ref": "#/$defs/CoordinateSpace" },
-        "metersPerSourceUnit": {
-          "oneOf": [
-            { "type": "number", "exclusiveMinimum": 0 },
-            { "type": "null" }
-          ]
-        },
+        "metersPerSourceUnit": { "type": "null" },
         "surfaceConstraints": {
-          "oneOf": [
-            {
-              "type": "array",
-              "maxItems": 64,
-              "items": { "$ref": "#/$defs/SurfaceConstraint" }
-            },
-            { "type": "null" }
-          ]
+          "description": "Not used. Splats Factory still sends it empty.",
+          "type": ["array", "null"],
+          "maxItems": 0
         },
         "targetCameras": {
           "oneOf": [
@@ -652,61 +595,13 @@
       "allOf": [
         {
           "if": {
-            "properties": {
-              "surfaceConstraints": { "type": "array", "minItems": 1 }
-            },
-            "required": ["surfaceConstraints"]
-          },
-          "then": {
-            "required": ["metersPerSourceUnit"],
-            "properties": {
-              "metersPerSourceUnit": { "type": "number", "exclusiveMinimum": 0 }
-            }
-          }
-        },
-        {
-          "if": {
             "properties": { "repairRegion": { "type": "array" } },
             "required": ["repairRegion"]
           },
           "then": {
             "required": ["targetCameras"],
             "properties": {
-              "mode": { "const": "repair_artifacts" },
               "targetCameras": { "type": "array", "minItems": 1 }
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": { "mode": { "const": "fill_angles" } },
-            "required": ["mode"]
-          },
-          "then": {
-            "required": ["targetCameras"],
-            "properties": {
-              "targetCameras": {
-                "type": "array",
-                "minItems": 3,
-                "maxItems": 12
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": { "model": { "const": "genfusion" } },
-            "required": ["model"]
-          },
-          "then": {
-            "properties": {
-              "mode": {
-                "enum": [
-                  "repair_artifacts",
-                  "water_reflective",
-                  "fill_angles"
-                ]
-              }
             }
           }
         }

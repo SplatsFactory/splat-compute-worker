@@ -260,7 +260,7 @@ fn test_refine_config_strict_invariants() {
     let recon_f = file_entry("reconstruction", "sparse.tar", b"abcdefghij");
     let allowed = vec!["difix_ref".to_string()];
 
-    // Valid refine submission with surfaceConstraints + fill_angles + flat 16 worldToCamera.
+    // Valid refine submission with flat 16 worldToCamera.
     let flat_pin = json!({
         "id": "pin_flat",
         "worldToCamera": [1,0,0,0, 0,1,0,0, 0,0,1,2, 0,0,0,1],
@@ -277,21 +277,13 @@ fn test_refine_config_strict_invariants() {
         "sourceCaptureId": "cap-1",
         "files": [splat_f, cap_f, recon_f],
         "refineConfig": {
-            "mode": "fill_angles",
+            "mode": "repair_artifacts",
             "model": "difix_ref",
             "strength": "balanced",
             "distillSteps": 1500,
             "anchorRealViewWeight": 0.7,
             "previewIntervalSteps": 250,
             "coordinateSpace": "parent-ply-v1",
-            "metersPerSourceUnit": 1.0,
-            "surfaceConstraints": [{
-                "kind": "water",
-                "center": [0.0, 0.0, 0.0],
-                "rotationXYZW": [0.0, 0.0, 0.0, 1.0],
-                "halfExtentsXZ": [4.0, 6.0],
-                "thicknessMeters": 0.35
-            }],
             "targetCameras": [flat_pin, target_pin("pin_2", 1.0), target_pin("pin_3", 2.0)]
         }
     });
@@ -300,7 +292,6 @@ fn test_refine_config_strict_invariants() {
     let rcfg = norm.refine_config.as_ref().unwrap();
     assert_eq!(rcfg.model, "difix_ref");
     assert_eq!(rcfg.target_cameras.len(), 3);
-    assert_eq!(rcfg.surface_constraints.len(), 1);
 
     // Reject unadvertised model.
     assert!(validate_job_submission(
@@ -310,25 +301,6 @@ fn test_refine_config_strict_invariants() {
         false
     )
     .is_err());
-
-    // Reject missing metersPerSourceUnit when surfaceConstraints non-empty.
-    let mut no_scale = valid.clone();
-    no_scale["refineConfig"]
-        .as_object_mut()
-        .unwrap()
-        .remove("metersPerSourceUnit");
-    let err =
-        validate_job_submission(&no_scale, Some(&allowed), DEFAULT_MAX_SPLAT_FILE_BYTES, false)
-            .unwrap_err();
-    assert!(err.to_string().contains("metersPerSourceUnit is required"));
-
-    // Reject non-unit quaternion in surfaceConstraints.
-    let mut bad_quat = valid.clone();
-    bad_quat["refineConfig"]["surfaceConstraints"][0]["rotationXYZW"] = json!([0.0, 0.0, 0.0, 2.0]);
-    assert!(
-        validate_job_submission(&bad_quat, Some(&allowed), DEFAULT_MAX_SPLAT_FILE_BYTES, false)
-            .is_err()
-    );
 
     // Reject reflection (det = -1) in targetCameras worldToCamera.
     let mut refl = valid.clone();
@@ -344,14 +316,6 @@ fn test_refine_config_strict_invariants() {
         validate_job_submission(&dup_cam, Some(&allowed), DEFAULT_MAX_SPLAT_FILE_BYTES, false)
             .unwrap_err();
     assert!(err.to_string().contains("Duplicate targetCameras id"));
-
-    // Reject < 3 pins in fill_angles.
-    let mut too_few = valid.clone();
-    too_few["refineConfig"]["targetCameras"] = json!([target_pin("p1", 0.0), target_pin("p2", 1.0)]);
-    assert!(
-        validate_job_submission(&too_few, Some(&allowed), DEFAULT_MAX_SPLAT_FILE_BYTES, false)
-            .is_err()
-    );
 
     // Reject duplicate canonical manifest paths (`frame_001.jpg` vs `./frame_001.jpg`).
     let mut dup_manifest = valid.clone();
@@ -784,8 +748,6 @@ fn test_contract_golden_fixtures_conformance() {
         "valid_reconstruct_single_camera.json",
         "valid_reconstruct_multicam_pairs.json",
         "valid_train_gsplat.json",
-        "valid_refine_water_reflective.json",
-        "valid_refine_fill_angles.json",
         "valid_refine_brushed_repair.json",
     ] {
         let p = fixtures_dir.join(valid_file);

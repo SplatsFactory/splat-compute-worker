@@ -22,14 +22,13 @@ Single-source-of-truth schema and deterministic golden fixtures shared by:
 
 Consumers validate payloads in two layers:
 
-1. **Structural (JSON Schema Draft 2020-12)**: types, enums, string patterns, bounds, required fields, and conditional rules (`stage == "refine"`, `mode == "fill_angles"`, `surfaceConstraints` requiring `metersPerSourceUnit`, `matcher == "pairs"` requiring `matchPairsPath`).
+1. **Structural (JSON Schema Draft 2020-12)**: types, enums, string patterns, bounds, required fields, and conditional rules (`stage == "refine"`, `repairRegion` requiring `targetCameras`, `matcher == "pairs"` requiring `matchPairsPath`).
 2. **Semantic & Runtime (beyond JSON Schema)**:
    - Unique `(role, relativePath)` keys across `files`.
    - When `stage == "reconstruct"` and `matchPairsPath` is set, `matchPairsPath` must match a declared file with role `"reconstruction"` or `"capture"`.
-   - `surfaceConstraints[*].rotationXYZW`: normalized unit quaternion (`|‖q‖ - 1| <= 1e-3`).
    - `targetCameras[*].id`: unique across `targetCameras`.
    - `targetCameras[*].worldToCamera`: row-major 4×4 rigid OpenCV pose with bottom row `[0, 0, 0, 1]` (`tol 1e-5`), orthonormal upper-left 3×3 rotation `R` (`|R^T R - I| <= 1e-3`), and proper handedness `det(R) = +1` (`tol 1e-3`).
-   - `repairRegion`: 1–2000 balls (`center`, `radius`) in the parent PLY's own coordinates, only with `mode == "repair_artifacts"` and at least one `targetCameras` entry (the views it was brushed from). Without it the whole splat is repaired. The result is one ordinary splat: the captured splats first, in their original order with only opacity changed, then the new ones.
+   - `repairRegion`: 1–2000 balls (`center`, `radius`) in the parent PLY's own coordinates, with at least one `targetCameras` entry (the views it was brushed from). Without it the whole splat is repaired. The result is one ordinary splat: the captured splats first, in their original order with only opacity changed, then the new ones.
    - `refineConfig.model`: must be advertised by the worker (`GET /v1/health` `capabilities.refine`), support `refineConfig.mode`, and have its `requiresReferenceFrames` (`role == "capture"`) and `requiresReconstruction` (`role == "reconstruction"`) satisfied by `files`.
    - Normalized legacy `reconstruct`/`train` submissions normalize `cameraModel` / `cameraModelsByGroup` values to uppercase with underscores (`simple-radial` -> `SIMPLE_RADIAL`) and sort `cameraModelsByGroup` keys.
 
@@ -101,8 +100,6 @@ Before the 12-hour limit, the VM is also left running when it may hold the only 
 | `valid_reconstruct_single_camera.json` | `JobSubmission` | Legacy single-camera GLOMAP reconstruction |
 | `valid_reconstruct_multicam_pairs.json` | `JobSubmission` | Multi-camera `per_folder` + custom `pairs` matching |
 | `valid_train_gsplat.json` | `JobSubmission` | `gsplat` training with `scenePrep` |
-| `valid_refine_water_reflective.json` | `JobSubmission` | `water_reflective` refine with finite OBB + scale |
-| `valid_refine_fill_angles.json` | `JobSubmission` | `fill_angles` refine with 3 rigid OpenCV target pins |
 | `valid_job_created.json` | `JobCreatedResponse` | `POST /v1/jobs` creation response |
 | `valid_job_status.json` | `JobStatusResponse` | `GET /v1/jobs/{jobId}` full job status + artifacts |
 | `valid_events_stream.json` | `JobEvent[]` | Ordered SSE event sequence across all core event kinds |

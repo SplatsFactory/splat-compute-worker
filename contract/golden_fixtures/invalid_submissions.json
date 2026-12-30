@@ -218,7 +218,7 @@
       "attemptId": "attempt-invalid-12",
       "sourceCaptureId": "capture-invalid-12",
       "refineConfig": {
-        "mode": "fill_angles",
+        "mode": "repair_artifacts",
         "model": "mock",
         "strength": "balanced",
         "distillSteps": 1000,
@@ -288,7 +288,7 @@
       "attemptId": "attempt-invalid-13",
       "sourceCaptureId": "capture-invalid-13",
       "refineConfig": {
-        "mode": "fill_angles",
+        "mode": "repair_artifacts",
         "model": "mock",
         "strength": "balanced",
         "distillSteps": 1000,
@@ -358,7 +358,7 @@
       "attemptId": "attempt-invalid-14",
       "sourceCaptureId": "capture-invalid-14",
       "refineConfig": {
-        "mode": "fill_angles",
+        "mode": "repair_artifacts",
         "model": "mock",
         "strength": "balanced",
         "distillSteps": 1000,
@@ -407,71 +407,6 @@
             "fy": 1000.0,
             "cx": 640.0,
             "cy": 360.0
-          }
-        ]
-      },
-      "files": [
-        {
-          "role": "splat",
-          "relativePath": "parent.ply",
-          "byteCount": 4096,
-          "sha256": "4444444444444444444444444444444444444444444444444444444444444444"
-        }
-      ]
-    }
-  },
-  {
-    "name": "missing_meters_per_source_unit_with_surface_constraints",
-    "expectedErrorCode": "invalidSubmission",
-    "payload": {
-      "stage": "refine",
-      "attemptId": "attempt-invalid-15",
-      "sourceCaptureId": "capture-invalid-15",
-      "refineConfig": {
-        "mode": "water_reflective",
-        "model": "mock",
-        "strength": "balanced",
-        "distillSteps": 1000,
-        "surfaceConstraints": [
-          {
-            "kind": "water",
-            "center": [0.0, 0.0, 0.0],
-            "rotationXYZW": [0.0, 0.0, 0.0, 1.0],
-            "halfExtentsXZ": [2.0, 3.0],
-            "thicknessMeters": 0.25
-          }
-        ]
-      },
-      "files": [
-        {
-          "role": "splat",
-          "relativePath": "parent.ply",
-          "byteCount": 4096,
-          "sha256": "4444444444444444444444444444444444444444444444444444444444444444"
-        }
-      ]
-    }
-  },
-  {
-    "name": "non_unit_surface_quaternion",
-    "expectedErrorCode": "invalidSubmission",
-    "payload": {
-      "stage": "refine",
-      "attemptId": "attempt-invalid-16",
-      "sourceCaptureId": "capture-invalid-16",
-      "refineConfig": {
-        "mode": "water_reflective",
-        "model": "mock",
-        "strength": "balanced",
-        "distillSteps": 1000,
-        "metersPerSourceUnit": 1.0,
-        "surfaceConstraints": [
-          {
-            "kind": "glass",
-            "center": [0.0, 0.0, 0.0],
-            "rotationXYZW": [1.0, 1.0, 1.0, 1.0],
-            "halfExtentsXZ": [2.0, 3.0],
-            "thicknessMeters": 0.1
           }
         ]
       },
@@ -556,61 +491,6 @@
     }
   },
   {
-    "name": "fill_angles_too_few_target_cameras",
-    "expectedErrorCode": "invalidSubmission",
-    "payload": {
-      "stage": "refine",
-      "attemptId": "attempt-invalid-20",
-      "sourceCaptureId": "capture-invalid-20",
-      "refineConfig": {
-        "mode": "fill_angles",
-        "model": "mock",
-        "strength": "balanced",
-        "distillSteps": 1000,
-        "targetCameras": [
-          {
-            "id": "pin-1",
-            "worldToCamera": [
-              [1.0, 0.0, 0.0, 0.0],
-              [0.0, 1.0, 0.0, 0.0],
-              [0.0, 0.0, 1.0, 0.0],
-              [0.0, 0.0, 0.0, 1.0]
-            ],
-            "width": 1280,
-            "height": 720,
-            "fx": 1000.0,
-            "fy": 1000.0,
-            "cx": 640.0,
-            "cy": 360.0
-          },
-          {
-            "id": "pin-2",
-            "worldToCamera": [
-              [1.0, 0.0, 0.0, 1.0],
-              [0.0, 1.0, 0.0, 0.0],
-              [0.0, 0.0, 1.0, 0.0],
-              [0.0, 0.0, 0.0, 1.0]
-            ],
-            "width": 1280,
-            "height": 720,
-            "fx": 1000.0,
-            "fy": 1000.0,
-            "cx": 640.0,
-            "cy": 360.0
-          }
-        ]
-      },
-      "files": [
-        {
-          "role": "splat",
-          "relativePath": "parent.ply",
-          "byteCount": 4096,
-          "sha256": "4444444444444444444444444444444444444444444444444444444444444444"
-        }
-      ]
-    }
-  },
-  {
     "name": "duplicate_target_camera_ids",
     "expectedErrorCode": "invalidSubmission",
     "payload": {
@@ -618,7 +498,7 @@
       "attemptId": "attempt-invalid-21",
       "sourceCaptureId": "capture-invalid-21",
       "refineConfig": {
-        "mode": "fill_angles",
+        "mode": "repair_artifacts",
         "model": "mock",
         "strength": "balanced",
         "distillSteps": 1000,
@@ -862,47 +742,6 @@
         "strength": "balanced",
         "distillSteps": 1000,
         "targetCameras": [],
-        "repairRegion": [{ "center": [0.0, 0.0, 3.0], "radius": 0.2 }]
-      },
-      "files": [
-        {
-          "role": "splat",
-          "relativePath": "parent.ply",
-          "byteCount": 4096,
-          "sha256": "4444444444444444444444444444444444444444444444444444444444444444"
-        }
-      ]
-    }
-  },
-  {
-    "name": "repair_region_in_another_mode",
-    "expectedErrorCode": "invalidSubmission",
-    "payload": {
-      "stage": "refine",
-      "attemptId": "attempt-invalid-29",
-      "sourceCaptureId": "capture-invalid-29",
-      "refineConfig": {
-        "mode": "water_reflective",
-        "model": "mock",
-        "strength": "balanced",
-        "distillSteps": 1000,
-        "targetCameras": [
-          {
-            "id": "brush-1",
-            "worldToCamera": [
-              [1.0, 0.0, 0.0, 0.0],
-              [0.0, 1.0, 0.0, 0.0],
-              [0.0, 0.0, 1.0, 0.0],
-              [0.0, 0.0, 0.0, 1.0]
-            ],
-            "width": 1280,
-            "height": 720,
-            "fx": 1000.0,
-            "fy": 1000.0,
-            "cx": 640.0,
-            "cy": 360.0
-          }
-        ],
         "repairRegion": [{ "center": [0.0, 0.0, 3.0], "radius": 0.2 }]
       },
       "files": [

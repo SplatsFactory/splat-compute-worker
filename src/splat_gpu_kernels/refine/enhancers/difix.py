@@ -405,13 +405,7 @@ class DifixRefEnhancer(RefineEnhancer):
             raise RuntimeError("DifixRefEnhancer.load() must be called before enhance_view()")
         import torch
 
-        default_prompts = {
-            "repair_artifacts": "remove degradation and floating artifacts, preserve scene details",
-            "water_reflective": "remove water surface floaters and reconstruct coherent reflections",
-            "fill_angles": "remove degradation and complete missing regions consistently with reference view",
-            "sky_outpaint": "clean sky horizon and remove floating sky artifacts",
-        }
-        text_prompt = prompt or default_prompts.get(mode, default_prompts["repair_artifacts"])
+        text_prompt = prompt or "remove degradation and floating artifacts, preserve scene details"
         timestep_map = {"conservative": 150, "balanced": 199, "aggressive": 249}
         timestep = timestep_map.get(strength, 199)
 

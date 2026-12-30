@@ -52,7 +52,7 @@ Unauthenticated, cheap readiness and capability probe (returns zero account data
   "refineModels": [
     {
       "id": "difix_ref",
-      "modes": ["repair_artifacts", "water_reflective", "fill_angles", "sky_outpaint"],
+      "modes": ["repair_artifacts"],
       "license": "non-commercial",
       "requiresReferenceFrames": true,
       "requiresReconstruction": true
@@ -160,23 +160,13 @@ When `"stage": "refine"`, `files` MUST declare exactly 1 `.ply` entry with `"rol
   "attemptId": "attempt-1",
   "sourceCaptureId": "capture-1",
   "refineConfig": {
-    "mode": "water_reflective",
+    "mode": "repair_artifacts",
     "model": "difix_ref",
     "strength": "balanced",
     "distillSteps": 1500,
     "anchorRealViewWeight": 0.7,
     "previewIntervalSteps": 250,
     "coordinateSpace": "parent-ply-v1",
-    "metersPerSourceUnit": 1.0,
-    "surfaceConstraints": [
-      {
-        "kind": "water",
-        "center": [0.0, 0.0, 0.0],
-        "rotationXYZW": [0.0, 0.0, 0.0, 1.0],
-        "halfExtentsXZ": [4.0, 6.0],
-        "thicknessMeters": 0.35
-      }
-    ],
     "targetCameras": []
   },
   "files": [
@@ -188,14 +178,12 @@ When `"stage": "refine"`, `files` MUST declare exactly 1 `.ply` entry with `"rol
 ```
 
 `refineConfig` invariants:
-- `mode`: `"repair_artifacts"` | `"water_reflective"` | `"fill_angles"` | `"sky_outpaint"` (must be supported by `model`).
+- `mode`: `"repair_artifacts"`.
 - `model`: advertised enabled model ID from `GET /v1/health`.
 - `strength`: `"conservative"` | `"balanced"` | `"aggressive"`.
-- `distillSteps`: integer in `1..20000`; `previewIntervalSteps`: integer in `1..20000`; `anchorRealViewWeight`: finite float in `0.0..1.0`.
+- `distillSteps`: integer in `1..20000`; `previewIntervalSteps` (integer in `1..20000`) and `anchorRealViewWeight` (`0.0..1.0`) are checked but change nothing.
 - `coordinateSpace`: `"parent-ply-v1"` (output PLY preserves exact parent coordinate frame and SH degree).
-- `metersPerSourceUnit`: optional finite positive float; **required** whenever `surfaceConstraints` is non-empty (`thicknessMeters` is converted to source units via `thicknessMeters / metersPerSourceUnit`).
-- `surfaceConstraints`: finite OBB planes (`kind`: `"water"` | `"glass"`, finite 3-float `center`, normalized unit quaternion `rotationXYZW`, positive 2-float `halfExtentsXZ` in source units, positive `thicknessMeters`).
-- `targetCameras`: 3–12 camera pins required when `mode == "fill_angles"`. Each pin requires unique `id`, row-major 4×4 rigid OpenCV `worldToCamera` (proper orthonormal `R` with `det(R) = +1` and bottom row `[0, 0, 0, 1]`), positive integer `width`/`height`, positive finite `fx`/`fy`, and finite `cx`/`cy`.
+- `targetCameras`: up to 12 camera pins, required with `repairRegion` (see [contract/README.md](../contract/README.md)). Each pin requires unique `id`, row-major 4×4 rigid OpenCV `worldToCamera` (proper orthonormal `R` with `det(R) = +1` and bottom row `[0, 0, 0, 1]`), positive integer `width`/`height`, positive finite `fx`/`fy`, and finite `cx`/`cy`.
 
 ### `PUT /v1/jobs/{jobId}/files`
 
