@@ -341,6 +341,9 @@ pub struct TrainingConfig {
     pub preview_interval_steps: i64,
     pub preview_max_splats: i64,
     pub preview_render_interval_steps: i64,
+    /// Omitted when unset so existing normalized submissions stay byte-for-byte identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_split_every: Option<u32>,
     pub scene_prep: Option<Value>,
 }
 
@@ -1554,6 +1557,14 @@ pub fn validate_job_submission(
     let stage_str = obj.get("stage").and_then(Value::as_str).unwrap_or("");
     let stage = JobStage::parse(stage_str)?;
 
+    // A drop-box names an absolute path to write on this machine and can shut the VM down, so it
+    // is only for the Colab payload, which reads its own submission.json. Never take it over HTTP.
+    if obj.get("driveDropbox").is_some_and(|v| !v.is_null()) {
+        return Err(ProtocolError::validation(
+            "driveDropbox is only supported by the Colab payload, not by splat-worker",
+        ));
+    }
+
     let attempt_id = obj
         .get("attemptId")
         .and_then(Value::as_str)
@@ -1783,6 +1794,16 @@ pub fn validate_job_submission(
         }
     };
 
+    let eval_split_every = match train_raw.get("evalSplitEvery") {
+        None | Some(Value::Null) => None,
+        raw => {
+            let every = parse_legacy_i64(raw, 0, "trainingConfig.evalSplitEvery")?;
+            Some(u32::try_from(every).map_err(|_| {
+                ProtocolError::validation("trainingConfig.evalSplitEvery must be an integer >= 0")
+            })?)
+        }
+    };
+
     let training_config = TrainingConfig {
         trainer: train_raw
             .get("trainer")
@@ -1819,6 +1840,7 @@ pub fn validate_job_submission(
             500,
             "trainingConfig.previewRenderIntervalSteps",
         )?,
+        eval_split_every,
         scene_prep: train_raw
             .get("scenePrep")
             .and_then(|v| if v.is_null() { None } else { Some(v.clone()) }),

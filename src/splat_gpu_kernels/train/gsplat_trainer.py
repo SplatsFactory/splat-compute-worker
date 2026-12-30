@@ -14,7 +14,14 @@ if TYPE_CHECKING:
 
 from ..reconstruct.undistort import camera_intrinsics, safe_image_path, undistort_colmap_to_pinhole
 from ..refine.distill import load_frame_tensor_cuda, make_gsplat_colors, scaled_refine_dims
+from ..refine.geometry import split_holdout_indices
 from .preview_ply import SH_C0, export_compact_gsplat_preview_ply
+
+MAX_CONSECUTIVE_NON_FINITE_LOSSES = 20
+MAX_CONSECUTIVE_OOMS = 5
+MIN_TRAIN_FRAMES_WITH_HOLDOUT = 4
+DEFAULT_EVAL_INTERVAL_STEPS = 2500
+PREVIEW_PLYS_TO_KEEP = 2
 
 
 def compute_knn_initial_scales(
@@ -207,6 +214,123 @@ def prepare_training_frames(
     return frames, colmap_model, norm_scale, scene_scale
 
 
+def split_train_eval_frames(
+    frames: list[dict[str, Any]], eval_split_every: int
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Hold out every `eval_split_every`-th sorted frame, or none if too few would be left to train."""
+    if eval_split_every <= 0:
+        return frames, []
+    train_idx, eval_idx = split_holdout_indices(len(frames), holdout_stride=eval_split_every)
+    if not eval_idx or len(train_idx) < MIN_TRAIN_FRAMES_WITH_HOLDOUT:
+        return frames, []
+    return [frames[i] for i in train_idx], [frames[i] for i in eval_idx]
+
+
+def prune_preview_plys(output_dir: Path, keep: int = PREVIEW_PLYS_TO_KEEP) -> None:
+    """Delete all but the most recently written previews; a client may still be reading the last one."""
+    previews = sorted(
+        output_dir.glob("preview_step_*.ply"), key=lambda p: (p.stat().st_mtime_ns, p.name)
+    )
+    for stale in previews[:-keep]:
+        stale.unlink(missing_ok=True)
+
+
+def _psnr(render: Any, target: Any) -> float:
+    mse = float(((render.detach().clamp(0, 1) - target) ** 2).mean())
+    return round(-10.0 * math.log10(max(mse, 1e-8)), 2)
+
+
+def _render_frame(
+    params: Any, frame: dict[str, Any], *, sh_degree: int, rasterize_mode: str
+) -> tuple[Any, dict[str, Any]]:
+    import torch
+    import torch.nn.functional as F
+    from gsplat import rasterization
+
+    renders, _, info = rasterization(
+        means=params["means"],
+        quats=F.normalize(params["quats"], dim=-1),
+        scales=torch.exp(params["scales"]),
+        opacities=torch.sigmoid(params["opacities"]),
+        colors=make_gsplat_colors(params),
+        viewmats=frame["w2c"][None],
+        Ks=frame["K"][None],
+        width=frame["w"],
+        height=frame["h"],
+        sh_degree=sh_degree,
+        packed=True,
+        rasterize_mode=rasterize_mode,
+    )
+    return renders, info
+
+
+def _mean_holdout_psnr(
+    params: Any,
+    eval_frames: list[dict[str, Any]],
+    *,
+    sh_degree: int,
+    rasterize_mode: str,
+    device: str,
+) -> float:
+    import torch
+
+    scores = []
+    with torch.no_grad():
+        for frame in eval_frames:
+            target = load_frame_tensor_cuda(frame["path"], frame["w"], frame["h"], device=device)
+            renders, _ = _render_frame(
+                params, frame, sh_degree=sh_degree, rasterize_mode=rasterize_mode
+            )
+            scores.append(_psnr(renders[0], target[0]))
+    return round(sum(scores) / len(scores), 2)
+
+
+def _splat_tensors_are_consistent(params: Any, optimizers: dict[str, Any]) -> bool:
+    """True when an interrupted densification left every parameter and optimizer the same length."""
+    count = params["means"].shape[0]
+    for name, optimizer in optimizers.items():
+        param = params[name]
+        if param.shape[0] != count or optimizer.param_groups[0]["params"][0] is not param:
+            return False
+        state = optimizer.state.get(param)
+        if not state or any(
+            key != "step" and value.shape[0] != count for key, value in state.items()
+        ):
+            return False
+    return True
+
+
+def _export_full_ply(params: Any, norm_scale: float, path: Path) -> None:
+    """Export every splat with SH3, falling back to host memory if the GPU copy does not fit."""
+    import torch
+    import torch.nn.functional as F
+    from gsplat import export_splats
+
+    def _export(tensors: dict[str, Any]) -> None:
+        export_splats(
+            tensors["means"] / norm_scale,
+            tensors["scales"] - math.log(norm_scale),
+            F.normalize(tensors["quats"], dim=-1),
+            tensors["opacities"],
+            tensors["sh0"],
+            tensors["shN"],
+            format="ply",
+            save_to=str(path),
+        )
+
+    torch.cuda.empty_cache()
+    with torch.no_grad():
+        out_of_memory = False
+        try:
+            _export({name: params[name].detach() for name in params})
+        except torch.cuda.OutOfMemoryError:
+            out_of_memory = True
+        # Retry outside `except`: the live traceback would keep the failed GPU tensors allocated.
+        if out_of_memory:
+            torch.cuda.empty_cache()
+            _export({name: params[name].detach().cpu() for name in params})
+
+
 def run_gsplat_training(
     *,
     sparse_dir: Path,
@@ -227,13 +351,21 @@ def run_gsplat_training(
     on_progress: Callable[[dict[str, Any]], None] | None = None,
     on_preview_render: Callable[[Path, int, str, float], None] | None = None,
     on_preview_splat: Callable[[Path, int], None] | None = None,
+    eval_split_every: int = 0,
+    eval_interval: int = DEFAULT_EVAL_INTERVAL_STEPS,
+    checkpoint_interval: int = 0,
+    on_checkpoint: Callable[[Path, int, dict[str, Any]], None] | None = None,
+    on_warning: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """Run unified gsplat MCMC training with pinhole undistortion, maxResolution, and disk streaming."""
+    """Run unified gsplat MCMC training with pinhole undistortion, maxResolution, and disk streaming.
+
+    Isolated non-finite losses and CUDA OOMs skip a step instead of ending an unattended run.
+    """
     import numpy as np
     import pycolmap
     import torch
     import torch.nn.functional as F
-    from gsplat import MCMCStrategy, export_splats, rasterization
+    from gsplat import MCMCStrategy
     from PIL import Image
     from pytorch_msssim import ssim
 
@@ -244,6 +376,10 @@ def run_gsplat_training(
         "antialiased" if str(render_mode or "default").strip().lower() == "mip" else "classic"
     )
     output_dir.mkdir(parents=True, exist_ok=True)
+
+    def _warn(detail: str) -> None:
+        if callable(on_warning):
+            on_warning(detail)
 
     frames, model, norm_scale, scene_scale = prepare_training_frames(
         pycolmap=pycolmap,
@@ -287,11 +423,41 @@ def run_gsplat_training(
     strategy = MCMCStrategy(cap_max=cap, refine_start_iter=500, refine_stop_iter=refine_stop_iter)
     state = strategy.initialize_state()
     rng = random.Random(42)
-    n_frames = len(frames)
+    train_frames, eval_frames = split_train_eval_frames(frames, int(eval_split_every or 0))
+    if int(eval_split_every or 0) > 0 and not eval_frames:
+        _warn(f"Too few frames ({len(frames)}) to hold any out for evaluation; training on all of them")
+    n_frames = len(train_frames)
     frame_order = list(range(n_frames))
     rng.shuffle(frame_order)
     epoch_cursor = 0
+    non_finite_streak = 0
+    oom_streak = 0
+    train_psnr: float | None = None
+    eval_psnr: float | None = None
+    last_eval_step = 0
     t0 = time.monotonic()
+
+    def _zero_grads() -> None:
+        for opt in optimizers.values():
+            opt.zero_grad(set_to_none=True)
+
+    def _evaluate(completed_steps: int) -> None:
+        nonlocal eval_psnr, last_eval_step
+        last_eval_step = completed_steps
+        out_of_memory = False
+        try:
+            eval_psnr = _mean_holdout_psnr(
+                params,
+                eval_frames,
+                sh_degree=min(3, max(0, completed_steps - 1) // 1000),
+                rasterize_mode=rasterize_mode,
+                device=device,
+            )
+        except torch.cuda.OutOfMemoryError:
+            out_of_memory = True
+        if out_of_memory:
+            torch.cuda.empty_cache()
+            _warn(f"CUDA out of memory during held-out evaluation at step {completed_steps}; skipped it")
 
     for step in range(iters):
         if cancel_ev is not None and cancel_ev.is_set():
@@ -300,76 +466,114 @@ def run_gsplat_training(
         if epoch_cursor >= n_frames:
             rng.shuffle(frame_order)
             epoch_cursor = 0
-        fr = frames[frame_order[epoch_cursor]]
+        fr = train_frames[frame_order[epoch_cursor]]
         epoch_cursor += 1
-        gt = load_frame_tensor_cuda(fr["path"], fr["w"], fr["h"], device=device)
         sh_deg = min(3, step // 1000)
-        renders, _, info = rasterization(
-            means=params["means"],
-            quats=F.normalize(params["quats"], dim=-1),
-            scales=torch.exp(params["scales"]),
-            opacities=torch.sigmoid(params["opacities"]),
-            colors=make_gsplat_colors(params),
-            viewmats=fr["w2c"][None],
-            Ks=fr["K"][None],
-            width=fr["w"],
-            height=fr["h"],
-            sh_degree=sh_deg,
-            packed=True,
-            rasterize_mode=rasterize_mode,
-        )
-        strategy.step_pre_backward(params, optimizers, state, step, info)
-        l1 = F.l1_loss(renders, gt)
-        ssim_loss = 1.0 - ssim(renders.permute(0, 3, 1, 2), gt.permute(0, 3, 1, 2), data_range=1.0)
-        opacity_reg = 0.01 * torch.abs(torch.sigmoid(params["opacities"])).mean()
-        scale_reg = 0.01 * torch.abs(torch.exp(params["scales"])).mean()
-        loss = 0.8 * l1 + 0.2 * ssim_loss + opacity_reg + scale_reg
-        loss.backward()
-        for name, opt in optimizers.items():
-            opt.step()
-            opt.zero_grad(set_to_none=True)
-            if name == "means":
-                means_scheduler.step()
-        strategy.step_post_backward(
-            params,
-            optimizers,
-            state,
-            step,
-            info,
-            lr=float(means_scheduler.get_last_lr()[0]),
-        )
-
-        if callable(on_progress) and (step % 250 == 0 or step == iters - 1):
-            elapsed = max(0.01, time.monotonic() - t0)
-            mse = float(((renders[0].detach().clamp(0, 1) - gt[0]) ** 2).mean())
-            psnr = round(-10.0 * math.log10(max(mse, 1e-8)), 2)
-            on_progress(
-                {
-                    "currentStep": step + 1,
-                    "totalSteps": iters,
-                    "activeSplatCount": int(params["means"].shape[0]),
-                    "maxSplatCount": cap,
-                    "stepsPerSecond": round((step + 1) / elapsed, 2),
-                    "elapsedSeconds": round(elapsed, 1),
-                    "loss": round(float(loss), 4),
-                    "psnr": psnr,
-                }
+        gt = renders = info = l1 = ssim_loss = opacity_reg = scale_reg = loss = None
+        out_of_memory = False
+        densifying = False
+        try:
+            gt = load_frame_tensor_cuda(fr["path"], fr["w"], fr["h"], device=device)
+            renders, info = _render_frame(
+                params, fr, sh_degree=sh_deg, rasterize_mode=rasterize_mode
             )
+            strategy.step_pre_backward(params, optimizers, state, step, info)
+            l1 = F.l1_loss(renders, gt)
+            ssim_loss = 1.0 - ssim(
+                renders.permute(0, 3, 1, 2), gt.permute(0, 3, 1, 2), data_range=1.0
+            )
+            opacity_reg = 0.01 * torch.abs(torch.sigmoid(params["opacities"])).mean()
+            scale_reg = 0.01 * torch.abs(torch.exp(params["scales"])).mean()
+            loss = 0.8 * l1 + 0.2 * ssim_loss + opacity_reg + scale_reg
+            finite = bool(torch.isfinite(loss))
+            if finite:
+                loss.backward()
+                for name, opt in optimizers.items():
+                    opt.step()
+                    opt.zero_grad(set_to_none=True)
+                    if name == "means":
+                        means_scheduler.step()
+                densifying = True
+                strategy.step_post_backward(
+                    params,
+                    optimizers,
+                    state,
+                    step,
+                    info,
+                    lr=float(means_scheduler.get_last_lr()[0]),
+                )
+        except torch.cuda.OutOfMemoryError:
+            out_of_memory = True
 
-        if callable(on_preview_render) and (
-            ((step + 1) % render_interval == 0 and (step + 1) < iters) or step == iters - 1
-        ):
+        # Recover outside `except`: the live traceback would keep the failed GPU tensors allocated.
+        if out_of_memory:
+            gt = renders = info = l1 = ssim_loss = opacity_reg = scale_reg = loss = None
+            _zero_grads()
+            torch.cuda.empty_cache()
+            if densifying and not _splat_tensors_are_consistent(params, optimizers):
+                raise RuntimeError(
+                    f"CUDA out of memory while adding splats at step {step + 1}; "
+                    "lower maxSplats or maxResolution"
+                )
+            oom_streak += 1
+            if oom_streak > MAX_CONSECUTIVE_OOMS:
+                raise RuntimeError(
+                    f"CUDA out of memory on {oom_streak} consecutive steps (step {step + 1}); "
+                    "lower maxSplats or maxResolution"
+                )
+            strategy.refine_stop_iter = min(strategy.refine_stop_iter, step)
+            _warn(
+                f"CUDA out of memory at step {step + 1}; stopped adding splats at "
+                f"{int(params['means'].shape[0])} and continuing"
+            )
+            continue
+        if not finite:
+            gt = renders = info = l1 = ssim_loss = opacity_reg = scale_reg = loss = None
+            _zero_grads()
+            non_finite_streak += 1
+            if non_finite_streak > MAX_CONSECUTIVE_NON_FINITE_LOSSES:
+                raise RuntimeError(
+                    f"Training diverged: the loss was NaN or infinite on {non_finite_streak} "
+                    f"consecutive steps (step {step + 1})"
+                )
+            _warn(f"Skipped step {step + 1}: the loss was NaN or infinite")
+            continue
+        oom_streak = 0
+        non_finite_streak = 0
+
+        done = step + 1
+        evaluated = bool(eval_frames) and (done % max(1, eval_interval) == 0 or done == iters)
+        if evaluated:
+            _evaluate(done)
+
+        if callable(on_progress) and (step % 250 == 0 or done == iters or evaluated):
+            elapsed = max(0.01, time.monotonic() - t0)
+            train_psnr = _psnr(renders[0], gt[0])
+            progress = {
+                "currentStep": done,
+                "totalSteps": iters,
+                "activeSplatCount": int(params["means"].shape[0]),
+                "maxSplatCount": cap,
+                "stepsPerSecond": round(done / elapsed, 2),
+                "elapsedSeconds": round(elapsed, 1),
+                "loss": round(float(loss.detach()), 4),
+                "psnr": train_psnr,
+            }
+            if eval_psnr is not None:
+                progress["evalPsnr"] = eval_psnr
+            on_progress(progress)
+
+        if callable(on_preview_render) and (done % render_interval == 0 or done == iters):
             img_out = renders[0].detach().clamp(0, 1)
-            mse_r = float(((img_out - gt[0]) ** 2).mean())
-            psnr_r = round(-10.0 * math.log10(max(mse_r, 1e-8)), 2)
-            render_path = output_dir / f"render_step_{step + 1:06d}.jpg"
+            render_path = output_dir / f"render_step_{done:06d}.jpg"
             pil_out = Image.fromarray((img_out * 255.0).to(torch.uint8).cpu().numpy())
             pil_out.thumbnail((960, 960))
             pil_out.save(render_path, quality=85)
-            on_preview_render(render_path, step + 1, fr["name"], psnr_r)
+            on_preview_render(render_path, done, fr["name"], _psnr(renders[0], gt[0]))
+            del img_out
 
-        if callable(on_preview_splat) and (step + 1) % preview_interval == 0 and (step + 1) < iters:
-            prev_path = output_dir / f"preview_step_{step + 1:06d}.ply"
+        if callable(on_preview_splat) and done % preview_interval == 0 and done < iters:
+            prev_path = output_dir / f"preview_step_{done:06d}.ply"
             export_compact_gsplat_preview_ply(
                 prev_path,
                 means=params["means"] / norm_scale,
@@ -379,25 +583,53 @@ def run_gsplat_training(
                 sh0=params["sh0"],
                 max_splats=preview_max_splats,
             )
-            on_preview_splat(prev_path, step + 1)
+            on_preview_splat(prev_path, done)
+            prune_preview_plys(output_dir)
+
+        checkpoint_due = (
+            callable(on_checkpoint)
+            and checkpoint_interval > 0
+            and done % checkpoint_interval == 0
+            and done < iters
+        )
+        if checkpoint_due:
+            train_psnr = _psnr(renders[0], gt[0])
+            metrics = {
+                "totalSteps": iters,
+                "splatCount": int(params["means"].shape[0]),
+                "loss": round(float(loss.detach()), 4),
+                "psnr": train_psnr,
+                "evalPsnr": eval_psnr,
+            }
 
         del renders, gt, info, loss, l1, ssim_loss, opacity_reg, scale_reg
 
+        if checkpoint_due:
+            ckpt_path = output_dir / f"checkpoint_step_{done:06d}.ply"
+            try:
+                _export_full_ply(params, norm_scale, ckpt_path)
+                on_checkpoint(ckpt_path, done, metrics)
+            except Exception as exc:
+                ckpt_path.unlink(missing_ok=True)
+                _warn(f"Could not write the step {done} checkpoint: {exc}")
+            torch.cuda.empty_cache()
+
+    if eval_frames and last_eval_step < iters:
+        _evaluate(iters)
+
+    # Adam keeps two extra copies of every splat; release them before the full-size export.
+    _zero_grads()
+    optimizers.clear()
+    del means_scheduler
     final_ply = output_dir / final_ply_name
-    export_splats(
-        params["means"].detach() / norm_scale,
-        params["scales"].detach() - math.log(norm_scale),
-        F.normalize(params["quats"].detach(), dim=-1),
-        params["opacities"].detach(),
-        params["sh0"].detach(),
-        params["shN"].detach(),
-        format="ply",
-        save_to=str(final_ply),
-    )
+    _export_full_ply(params, norm_scale, final_ply)
     return {
         "cancelled": False,
         "iterations": iters,
         "splatCount": int(params["means"].shape[0]),
         "finalPly": final_ply,
         "frameCount": len(frames),
+        "evalFrameCount": len(eval_frames),
+        "psnr": train_psnr,
+        "evalPsnr": eval_psnr,
     }

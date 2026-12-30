@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import hashlib
 import io
 import json
@@ -691,6 +692,12 @@ def _install_mcmc_training_mocks(
     fake_torch = types.ModuleType("torch")
     fake_torch.float32 = "float32"
     fake_torch.uint8 = "uint8"
+    fake_torch.cuda = types.SimpleNamespace(
+        OutOfMemoryError=type("OutOfMemoryError", (RuntimeError,), {}),
+        empty_cache=lambda: None,
+    )
+    fake_torch.no_grad = contextlib.nullcontext
+    fake_torch.isfinite = lambda t: math.isfinite(float(t))
     fake_torch.tensor = lambda data, dtype=None, device="cpu": _ScalarTensor(1.0, (1, 4), data)
     fake_torch.from_numpy = _from_numpy
     fake_torch.eye = lambda n, dtype=None, device="cpu": _ScalarTensor(1.0, (n, n))

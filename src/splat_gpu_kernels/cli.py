@@ -16,9 +16,19 @@ import tarfile
 import threading
 import time
 import traceback
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Collection, Sequence
 
+from .dropbox import (
+    CLIENT_ACK_NAME,
+    DriveDropbox,
+    emit_dropbox_warning,
+    parse_dropbox,
+    sync_checkpoint,
+    sync_final_artifacts,
+    wait_for_client_ack_or_unassign,
+)
 from .events import EventWriter, query_nvidia_gpu, redact_secrets
 from .reconstruct import (
     camera_intrinsics,
@@ -372,6 +382,7 @@ def run_train_job(
     ensure_cuda_arch_fn: Callable[[], None] = ensure_cuda_arch_env,
     final_ply_prefix: str = "gsplat",
     finished_detail_suffix: str = "on GPU",
+    dropbox: DriveDropbox | None = None,
 ) -> dict[str, Any]:
     """Execute unified gsplat MCMC training and emit NDJSON progress + preview/final artifacts."""
     if ensure_packages_fn is not None:
@@ -387,10 +398,13 @@ def run_train_job(
     render_interval = max(100, int(cfg.get("previewRenderIntervalSteps", 500)))
     max_res = int(cfg.get("maxResolution", 0) or 0)
     render_mode = str(cfg.get("renderMode") or "default").lower()
+    eval_split_every = max(0, int(cfg.get("evalSplitEvery") or 0))
 
     sparse_dir = locate_sparse_model(inputs_dir / "reconstruction")
 
     def _on_progress(info: dict[str, Any]) -> None:
+        eval_psnr = info.get("evalPsnr")
+        held_out = f" · held-out {eval_psnr} dB" if eval_psnr is not None else ""
         emit_fn(
             {
                 "kind": "progress",
@@ -398,7 +412,7 @@ def run_train_job(
                 "subphase": "gsplat",
                 "detail": (
                     f"Step {info['currentStep']} / {info['totalSteps']} "
-                    f"· loss {info['loss']:.4f} · PSNR {info['psnr']} dB"
+                    f"· loss {info['loss']:.4f} · PSNR {info['psnr']} dB{held_out}"
                 ),
                 "current": info["currentStep"],
                 "total": info["totalSteps"],
@@ -412,6 +426,7 @@ def run_train_job(
                     "elapsedSeconds": info["elapsedSeconds"],
                     "loss": info["loss"],
                     "psnr": info["psnr"],
+                    **({"evalPsnr": eval_psnr} if eval_psnr is not None else {}),
                 },
                 "gpu": query_gpu_fn(),
             }
@@ -450,6 +465,10 @@ def run_train_job(
             }
         )
 
+    def _on_checkpoint(path: Path, step: int, metrics: dict[str, Any]) -> None:
+        assert dropbox is not None
+        sync_checkpoint(dropbox, path, step, metrics, emit_fn=emit_fn)
+
     outcome = run_gsplat_training(
         sparse_dir=sparse_dir,
         images_dir=inputs_dir / "capture",
@@ -469,6 +488,10 @@ def run_train_job(
         on_progress=_on_progress,
         on_preview_render=_on_preview_render,
         on_preview_splat=_on_preview_splat,
+        eval_split_every=eval_split_every,
+        checkpoint_interval=dropbox.checkpoint_interval_steps if dropbox is not None else 0,
+        on_checkpoint=_on_checkpoint if dropbox is not None else None,
+        on_warning=lambda detail: emit_fn({"kind": "warning", "phase": "training", "detail": detail}),
     )
     final_ply: Path = outcome["finalPly"]
     emit_fn(
@@ -1014,6 +1037,35 @@ def run_refine_job(
     }
 
 
+def _load_dropbox(
+    submission: dict[str, Any], job_dir: Path, *, emit_fn: Callable[[dict[str, Any]], Any]
+) -> DriveDropbox | None:
+    """Read `driveDropbox` from the submission, or from `kernel-job-input.json` beside it."""
+    raw = submission.get("driveDropbox")
+    try:
+        kernel_input = job_dir / "kernel-job-input.json"
+        if raw is None and kernel_input.is_file():
+            raw = json.loads(kernel_input.read_text(encoding="utf-8")).get("driveDropbox")
+        dropbox = parse_dropbox(raw)
+        if dropbox is not None and dropbox.attempt_id is None:
+            dropbox = replace(dropbox, attempt_id=submission.get("attemptId"))
+        return dropbox
+    except Exception as exc:
+        emit_dropbox_warning(emit_fn, f"Google Drive drop-box is off: {exc}", phase="loading")
+        return None
+
+
+def _scalar_metrics(outcome: Any) -> dict[str, Any]:
+    """Keep the plain numbers from a stage result for the drop-box manifest."""
+    if not isinstance(outcome, dict):
+        return {}
+    return {
+        key: value
+        for key, value in outcome.items()
+        if isinstance(value, (int, float)) and not isinstance(value, bool)
+    }
+
+
 def run_job_dir(
     *,
     job_dir: Path,
@@ -1034,38 +1086,52 @@ def run_job_dir(
     )
 
     exit_code = 0
+    dropbox: DriveDropbox | None = None
+    dropbox_synced = False
+    final_artifacts: dict[Path, str] = {}
+
+    def _emit(event: dict[str, Any]) -> dict[str, Any]:
+        artifact = event.get("remoteArtifact")
+        if event.get("phase") == "exporting" and isinstance(artifact, dict):
+            final_artifacts[Path(artifact["remotePath"])] = str(artifact["kind"])
+        return writer.emit(event)
+
     try:
+        # An ack left by an earlier job in this folder must not claim this one.
+        (output_dir / CLIENT_ACK_NAME).unlink(missing_ok=True)
         sub_path = job_dir / "submission.json"
         if not sub_path.is_file():
             raise FileNotFoundError(f"Missing submission.json in job directory: {job_dir}")
         submission = json.loads(sub_path.read_text(encoding="utf-8"))
         stage = submission.get("stage")
+        dropbox = _load_dropbox(submission, job_dir, emit_fn=writer.emit)
         inputs_dir = resolve_inputs_root(job_dir)
 
         if stage == "reconstruct":
-            run_reconstruct_job(
+            outcome = run_reconstruct_job(
                 submission,
                 inputs_dir=inputs_dir,
                 output_dir=output_dir,
-                emit_fn=writer.emit,
+                emit_fn=_emit,
                 ensure_packages_fn=ensure_fn,
             )
         elif stage == "train":
-            run_train_job(
+            outcome = run_train_job(
                 submission,
                 inputs_dir=inputs_dir,
                 output_dir=output_dir,
-                emit_fn=writer.emit,
+                emit_fn=_emit,
                 ensure_packages_fn=ensure_fn,
                 final_ply_prefix=train_ply_prefix,
                 finished_detail_suffix=f"on {runtime_label} GPU",
+                dropbox=dropbox,
             )
         elif stage == "refine":
-            run_refine_job(
+            outcome = run_refine_job(
                 submission,
                 inputs_dir=inputs_dir,
                 output_dir=output_dir,
-                emit_fn=writer.emit,
+                emit_fn=_emit,
                 ensure_packages_fn=ensure_fn,
                 supported_models=supported_refine_models,
                 runtime_label=runtime_label,
@@ -1073,6 +1139,16 @@ def run_job_dir(
             )
         else:
             raise ValueError(f"Unsupported job stage: {stage!r}")
+
+        if dropbox is not None:
+            dropbox_synced = sync_final_artifacts(
+                dropbox,
+                [(kind, path) for path, kind in final_artifacts.items()],
+                job_id=str(submission.get("jobId") or dropbox.directory.name),
+                stage=stage,
+                metrics=_scalar_metrics(outcome),
+                emit_fn=writer.emit,
+            )
     except Exception as exc:
         safe_detail = redact_secrets(str(exc))
         safe_tb = redact_secrets(traceback.format_exc())
@@ -1084,6 +1160,9 @@ def run_job_dir(
         if done_file is not None:
             done_file.parent.mkdir(parents=True, exist_ok=True)
             done_file.write_text("1", encoding="utf-8")
+    # Never release a VM that still holds the only copy: a failed job or Drive sync keeps it.
+    if dropbox is not None and dropbox_synced:
+        wait_for_client_ack_or_unassign(dropbox, output_dir, emit_fn=writer.emit)
     return exit_code
 
 

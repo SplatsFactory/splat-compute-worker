@@ -39,6 +39,16 @@ Consumers validate payloads in two layers:
 - For artifacts, kernels emit `kernelArtifact` (relative path under `outputDir`); the host hashes (`sha256`), sizes (`byteCount`), registers an `ArtifactMetadata` record, assigns a monotonic `sequence`, and emits a standard HTTP v1 `JobEvent` over SSE.
 - Stateless Colab `.pyz` kernels emit `remoteArtifact` (`remotePath`) using the same schema.
 
+### Google Drive drop-box (`driveDropbox`, Colab payload only)
+
+The payload reads `driveDropbox` from `submission.json` (or `kernel-job-input.json` beside it). `splat-worker` rejects it over HTTP, because it names an absolute path to write and can shut the machine down.
+
+- Every `checkpointIntervalSteps`: `checkpoint_latest.ply`, then `checkpoint_latest.json` (its `sha256` tells you whether the two match).
+- After success: each final artifact, then `manifest.json`, then `DRIVE_DONE`. Read nothing until `DRIVE_DONE` exists. Files are replaced atomically.
+- Then `DONE` is written to the output directory. If `selfUnassignGraceSeconds > 0`, the payload waits that long for the client to create `CLIENT_ACK` there. With no ack it flushes Drive and unassigns the VM.
+- The VM is left running if the job fails, the Drive sync or flush fails, or the folder is not on a mounted volume, because the VM may then hold the only copy.
+- Drive errors are `warning` events and never fail the job.
+
 ## Consumer Conformance Checks
 
 - **Python (`pytest`)**: `uv run --extra dev pytest tests/test_contract_conformance.py`

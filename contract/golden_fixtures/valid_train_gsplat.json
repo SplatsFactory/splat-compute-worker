@@ -15,6 +15,7 @@
     "previewIntervalSteps": 1000,
     "previewMaxSplats": 100000,
     "previewRenderIntervalSteps": 500,
+    "evalSplitEvery": 8,
     "scenePrep": {
       "orientation": [0.0, 0.0, 0.0, 1.0],
       "crop": null

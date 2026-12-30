@@ -27,7 +27,8 @@
       "stepsPerSecond": 51.0,
       "elapsedSeconds": 19.6,
       "loss": 0.0912,
-      "psnr": 22.8
+      "psnr": 22.8,
+      "evalPsnr": 21.4
     },
     "gpu": {
       "providerName": "Linux CUDA",
@@ -74,5 +75,16 @@
         }
       ]
     }
+  },
+  {
+    "protocolVersion": 1,
+    "occurredAt": "2026-12-29T10:05:20Z",
+    "kind": "log",
+    "stage": "train",
+    "phase": "completed",
+    "subphase": "drive_dropbox",
+    "detail": "Google Drive drop-box synced 1 artifact",
+    "driveDropboxSynced": true,
+    "driveDropboxPath": "/content/drive/MyDrive/Splats Factory/Jobs/job-train-gsplat-0001"
   }
 ]

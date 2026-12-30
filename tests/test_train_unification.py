@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import sys
@@ -170,7 +171,11 @@ def _install_fake_training_stack(
     fake_torch.cuda = types.SimpleNamespace(
         is_available=lambda: False,
         get_device_capability=lambda idx=0: (8, 9),
+        OutOfMemoryError=type("OutOfMemoryError", (RuntimeError,), {}),
+        empty_cache=lambda: None,
     )
+    fake_torch.no_grad = contextlib.nullcontext
+    fake_torch.isfinite = lambda t: math.isfinite(float(t))
     fake_torch.tensor = lambda data, dtype=None, device="cpu": _FakeTensor(data, device=str(device))
     fake_torch.from_numpy = lambda arr: _FakeTensor(arr, getattr(arr, "shape", (1,)))
     fake_torch.eye = lambda n, dtype=None, device="cpu": _FakeTensor([[1.0 if i == j else 0.0 for j in range(n)] for i in range(n)], (n, n), str(device))

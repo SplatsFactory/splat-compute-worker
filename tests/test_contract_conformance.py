@@ -253,6 +253,7 @@ def test_protocol_schema_integrity_and_required_defs():
         "JobSubmission",
         "ReconstructionConfig",
         "TrainingConfig",
+        "DriveDropbox",
         "RefineConfig",
         "FileManifestEntry",
         "FileUploadResponse",
@@ -372,6 +373,8 @@ _STRUCTURAL_SCHEMA_INVALID_CASES = frozenset(
         "unsupported_mode_for_refine_model",
         "missing_required_capture_frames_for_difix_ref",
         "missing_required_reconstruction_for_difix_ref",
+        "negative_eval_split_every",
+        "drive_dropbox_directory_traversal",
     }
 )
 

@@ -457,10 +457,45 @@
         "previewIntervalSteps": { "type": "integer", "minimum": 0 },
         "previewMaxSplats": { "type": "integer", "minimum": 1 },
         "previewRenderIntervalSteps": { "type": "integer", "minimum": 0 },
+        "evalSplitEvery": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "Hold out every Nth name-sorted frame from training and report its mean PSNR as evalPsnr. 0 disables. Ignored when fewer than 4 training frames would remain."
+        },
         "scenePrep": {
           "type": ["object", "null"],
           "additionalProperties": true
         }
+      }
+    },
+    "DriveDropbox": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["directory"],
+      "description": "Google Drive delivery for unattended Colab runs. Only the Colab payload honours it; the splat-worker HTTP server rejects submissions that carry it.",
+      "properties": {
+        "directory": {
+          "type": "string",
+          "minLength": 2,
+          "pattern": "^/[^\\u0000]*$",
+          "not": { "pattern": "(^|/)\\.\\.?($|/)|//" },
+          "description": "Normalized absolute path on the worker, for example /content/drive/MyDrive/Splats Factory/Jobs/<job-id>."
+        },
+        "checkpointIntervalSteps": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "Training steps between checkpoint_latest.ply updates. 0 disables."
+        },
+        "selfUnassignGraceSeconds": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "Seconds to wait for CLIENT_ACK in the output directory after DONE and DRIVE_DONE before the VM unassigns itself. 0 disables."
+        },
+        "sceneName": { "type": ["string", "null"] },
+        "attemptID": { "type": ["string", "null"] }
       }
     },
     "SurfaceConstraint": {
@@ -674,6 +709,9 @@
         "refineConfig": {
           "oneOf": [{ "$ref": "#/$defs/RefineConfig" }, { "type": "null" }]
         },
+        "driveDropbox": {
+          "oneOf": [{ "$ref": "#/$defs/DriveDropbox" }, { "type": "null" }]
+        },
         "files": {
           "type": "array",
           "items": { "$ref": "#/$defs/FileManifestEntry" }
@@ -842,7 +880,8 @@
         "stepsPerSecond": { "type": ["number", "null"], "minimum": 0 },
         "elapsedSeconds": { "type": ["number", "null"], "minimum": 0 },
         "loss": { "type": ["number", "null"] },
-        "psnr": { "type": ["number", "null"] }
+        "psnr": { "type": ["number", "null"] },
+        "evalPsnr": { "type": ["number", "null"] }
       }
     },
     "ReconstructionTelemetry": {
@@ -1268,6 +1307,9 @@
         "workDir": { "type": ["string", "null"] },
         "cancelFlagPath": { "type": ["string", "null"] },
         "gpuDevice": { "type": ["string", "null"] },
+        "driveDropbox": {
+          "oneOf": [{ "$ref": "#/$defs/DriveDropbox" }, { "type": "null" }]
+        },
         "submission": { "$ref": "#/$defs/JobSubmission" }
       }
     },
@@ -1294,6 +1336,8 @@
         "detail": { "type": ["string", "null"] },
         "current": { "type": ["integer", "null"], "minimum": 0 },
         "total": { "type": ["integer", "null"], "minimum": 0 },
+        "driveDropboxSynced": { "type": ["boolean", "null"] },
+        "driveDropboxPath": { "type": ["string", "null"] },
         "training": {
           "oneOf": [
             { "$ref": "#/$defs/TrainingTelemetry" },
