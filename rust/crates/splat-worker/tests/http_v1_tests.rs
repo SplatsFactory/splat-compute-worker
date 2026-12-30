@@ -1108,6 +1108,7 @@ printf 'preview-ply-bytes' > "$OUT_DIR/preview_step_001000.ply"
 echo '{"kind":"artifact","phase":"training","detail":"preview ready","kernelArtifact":{"kind":"preview-splat","label":"preview_step_001000.ply","path":"preview_step_001000.ply","step":1000}}'
 printf 'fake-ply-bytes' > "$OUT_DIR/splat_final.ply"
 echo "{\"kind\":\"artifact\",\"phase\":\"exporting\",\"detail\":\"exported\",\"remoteArtifact\":{\"kind\":\"splat-ply\",\"label\":\"splat_final.ply\",\"remotePath\":\"$OUT_DIR/splat_final.ply\"}}" >> "$EVENTS_FILE"
+sleep 0.5 # The runner polls the events file every 100 ms; `finished` must not overtake it on stdout.
 echo '{"kind":"finished","phase":"completed","detail":"kernel done"}'
 "#;
     fs::write(&script_path, script).unwrap();

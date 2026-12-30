@@ -14,6 +14,8 @@ import math
 import os
 import re
 import secrets
+import stat
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,6 +28,7 @@ PROC_MOUNTS = Path("/proc/mounts")
 # `google.colab.drive` recognises its own mount by this filesystem type too.
 DRIVE_FS_TYPE_PREFIX = "fuse.drive"
 HANDOFF_CLAIM_NAME = "HANDOFF_CLAIM"
+CLIENT_CLAIM_NAME = "CLIENT_CLAIM"
 LEGACY_CLIENT_ACK_NAME = "CLIENT_ACK"
 DRIVE_DONE_NAME = "DRIVE_DONE"
 MANIFEST_NAME = "manifest.json"
@@ -149,6 +152,21 @@ def _open_exclusive(path: Path) -> int:
     return os.open(path, flags | getattr(os, "O_NOFOLLOW", 0), 0o644)
 
 
+def open_regular_file(path: Path) -> BinaryIO:
+    """Open for reading; fail on a symlink or anything else that is not a regular file."""
+    flags = os.O_RDONLY
+    for name in ("O_NOFOLLOW", "O_NONBLOCK", "O_BINARY"):
+        flags |= getattr(os, name, 0)
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "Not a regular file", str(path))
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _write_atomic(destination: Path, fill: Callable[[BinaryIO], None]) -> None:
     tmp = destination.with_name(f".tmp-{secrets.token_hex(8)}-{destination.name}")
     fd = _open_exclusive(tmp)
@@ -181,7 +199,7 @@ def atomic_copy(source: Path, destination: Path) -> tuple[str, int]:
 
     def _fill(handle: BinaryIO) -> None:
         nonlocal byte_count
-        with source.open("rb") as reader:
+        with open_regular_file(source) as reader:
             while chunk := reader.read(COPY_CHUNK_BYTES):
                 handle.write(chunk)
                 digest.update(chunk)
@@ -408,6 +426,27 @@ def _colab_unassign() -> None:
     runtime.unassign()
 
 
+class UnassignOnce:
+    """Unassigns the VM at most once, whichever thread asks. Later calls repeat the first outcome."""
+
+    def __init__(self, unassign_fn: Callable[[], None] = _colab_unassign) -> None:
+        self._unassign_fn = unassign_fn
+        self._lock = threading.Lock()
+        self._called = False
+        self._error: Exception | None = None
+
+    def __call__(self) -> None:
+        with self._lock:
+            if not self._called:
+                self._called = True
+                try:
+                    self._unassign_fn()
+                except Exception as exc:
+                    self._error = exc
+        if self._error is not None:
+            raise self._error
+
+
 def flush_drive(
     directory: Path,
     marker_name: str,
@@ -434,6 +473,60 @@ def flush_drive(
     return True
 
 
+def _create_claim(path: Path, owner: bytes) -> None:
+    fd = _open_exclusive(path)
+    try:
+        os.write(fd, owner)
+    finally:
+        os.close(fd)
+
+
+def _replace_claim(path: Path, owner: bytes) -> None:
+    def _fill(handle: BinaryIO) -> None:
+        handle.write(owner)
+
+    _write_atomic(path, _fill)
+
+
+def _leave_vm_to_client(claim: Path, emit_fn: EmitFn) -> None:
+    """The VM stays up with the results, so tell a waiting client that it may download them."""
+    try:
+        _replace_claim(claim, b"client")
+    except OSError as exc:
+        _unlink_quietly(claim)  # An older client can still create it.
+        emit_dropbox_warning(emit_fn, f"Could not hand the VM to the client: {exc}", phase="completed")
+
+
+def release_vm_at_wall_limit(
+    dropbox: DriveDropbox | None,
+    output_dir: Path,
+    *,
+    emit_fn: EmitFn,
+    flush_fn: Callable[[], None] = _colab_flush,
+    unassign_fn: Callable[[], None] = _colab_unassign,
+) -> str:
+    """Release the VM whatever it still holds and whoever claimed it, so it cannot run on unattended.
+
+    Returns `self_unassigned` or `unassign_failed`.
+    """
+    steps = [("mark the VM as released", lambda: _replace_claim(output_dir / HANDOFF_CLAIM_NAME, b"worker"))]
+    if dropbox is not None:
+        steps.append(("finish the Google Drive upload", flush_fn))
+    steps.append(("release the VM", unassign_fn))
+    result, problems = "self_unassigned", []
+    for what, step in steps:
+        try:
+            step()
+        except Exception as exc:
+            problems.append(f"Could not {what} at the time limit: {exc}")
+            if step is unassign_fn:
+                result = "unassign_failed"
+    # Reported last: on a full disk even a warning can fail, and that must not stop the release.
+    for detail in problems:
+        emit_dropbox_warning(emit_fn, detail, phase="completed")
+    return result
+
+
 def wait_for_client_claim_or_unassign(
     dropbox: DriveDropbox,
     output_dir: Path,
@@ -446,42 +539,44 @@ def wait_for_client_claim_or_unassign(
 ) -> str:
     """Give an awake client time to claim the VM, then claim it for the worker and release it.
 
-    Whoever creates `<output_dir>/HANDOFF_CLAIM` exclusively owns the VM's fate. Call only after
-    `DONE` and the Drive marker (`DRIVE_DONE` or `failure.json`) exist. Returns `disabled`,
-    `client_claimed`, `self_unassigned`, or `unassign_failed`.
+    Whoever creates `<output_dir>/HANDOFF_CLAIM` exclusively owns the VM's fate. A client that can
+    only upload, which overwrites, asks with `CLIENT_CLAIM` and this creates `HANDOFF_CLAIM` for it.
+    Call only after `DONE` and the Drive marker (`DRIVE_DONE` or `failure.json`) exist. Returns
+    `disabled`, `client_claimed`, `self_unassigned`, or `unassign_failed`.
     """
     grace = dropbox.self_unassign_grace_seconds
     if grace <= 0:
         return "disabled"
     claim = output_dir / HANDOFF_CLAIM_NAME
+    client_claim = output_dir / CLIENT_CLAIM_NAME
     legacy_ack = output_dir / LEGACY_CLIENT_ACK_NAME
     deadline = time.monotonic() + grace
-    while (remaining := deadline - time.monotonic()) > 0:
+    while True:
         if os.path.lexists(claim) or legacy_ack.exists():
             return "client_claimed"
+        client_asked = client_claim.is_file() and not client_claim.is_symlink()
+        remaining = deadline - time.monotonic()
+        if client_asked or remaining <= 0:
+            break
         time.sleep(min(poll_seconds, remaining))
 
     try:
-        fd = _open_exclusive(claim)
+        _create_claim(claim, b"client" if client_asked else b"worker")
     except FileExistsError:
         return "client_claimed"
     except OSError as exc:
         detail = f"Could not claim the VM, so it was left running: {exc}"
         emit_dropbox_warning(emit_fn, detail, phase="completed")
+        _leave_vm_to_client(claim, emit_fn)
         return "unassign_failed"
-    try:
-        os.write(fd, b"worker")
-    except OSError:
-        pass  # Creating the file is the claim; its text only says who won.
-    finally:
-        os.close(fd)
+    if client_asked:
+        return "client_claimed"
 
     if legacy_ack.exists():
         _unlink_quietly(claim)
         return "client_claimed"
     if not flush_drive(dropbox.directory, marker_name, emit_fn=emit_fn, flush_fn=flush_fn):
-        # The VM stays up with the results, so let a client claim it and download them.
-        _unlink_quietly(claim)
+        _leave_vm_to_client(claim, emit_fn)
         return "unassign_failed"
     try:
         unassign_fn()

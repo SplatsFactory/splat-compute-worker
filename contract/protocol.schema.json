@@ -1306,6 +1306,10 @@
         "label": { "$ref": "#/$defs/NonBlankString" },
         "remotePath": { "$ref": "#/$defs/NonBlankString" },
         "contentType": { "type": ["string", "null"] },
+        "byteCount": { "type": ["integer", "null"], "minimum": 0 },
+        "sha256": {
+          "oneOf": [{ "$ref": "#/$defs/Sha256Hex" }, { "type": "null" }]
+        },
         "step": { "type": ["integer", "null"], "minimum": 0 },
         "cameraName": { "type": ["string", "null"] },
         "psnr": { "type": ["number", "null"] }
