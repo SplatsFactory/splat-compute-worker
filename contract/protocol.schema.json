@@ -492,7 +492,7 @@
           "type": "integer",
           "minimum": 0,
           "default": 0,
-          "description": "Seconds to wait for CLIENT_ACK in the output directory after DONE and DRIVE_DONE before the VM unassigns itself. 0 disables."
+          "description": "Seconds a client has, after DONE is written, to claim the VM by exclusively creating HANDOFF_CLAIM in the output directory before the VM unassigns itself. 0 disables."
         },
         "sceneName": { "type": ["string", "null"] },
         "attemptID": { "type": ["string", "null"] }

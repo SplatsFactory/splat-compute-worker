@@ -57,6 +57,17 @@
   {
     "protocolVersion": 1,
     "occurredAt": "2026-12-29T10:05:00Z",
+    "kind": "log",
+    "stage": "train",
+    "phase": "exporting",
+    "subphase": "drive_dropbox",
+    "detail": "Google Drive drop-box synced 1 artifact",
+    "driveDropboxSynced": true,
+    "driveDropboxPath": "/content/drive/MyDrive/Splats Factory/Jobs/job-train-gsplat-0001"
+  },
+  {
+    "protocolVersion": 1,
+    "occurredAt": "2026-12-29T10:05:20Z",
     "kind": "finished",
     "stage": "train",
     "phase": "completed",
@@ -75,16 +86,5 @@
         }
       ]
     }
-  },
-  {
-    "protocolVersion": 1,
-    "occurredAt": "2026-12-29T10:05:20Z",
-    "kind": "log",
-    "stage": "train",
-    "phase": "completed",
-    "subphase": "drive_dropbox",
-    "detail": "Google Drive drop-box synced 1 artifact",
-    "driveDropboxSynced": true,
-    "driveDropboxPath": "/content/drive/MyDrive/Splats Factory/Jobs/job-train-gsplat-0001"
   }
 ]

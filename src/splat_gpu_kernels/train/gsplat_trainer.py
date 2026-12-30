@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import random
+import stat
 import threading
 import time
 from pathlib import Path
@@ -228,10 +229,15 @@ def split_train_eval_frames(
 
 def prune_preview_plys(output_dir: Path, keep: int = PREVIEW_PLYS_TO_KEEP) -> None:
     """Delete all but the most recently written previews; a client may still be reading the last one."""
-    previews = sorted(
-        output_dir.glob("preview_step_*.ply"), key=lambda p: (p.stat().st_mtime_ns, p.name)
-    )
-    for stale in previews[:-keep]:
+    previews: list[tuple[int, str, Path]] = []
+    for path in output_dir.glob("preview_step_*.ply"):
+        try:
+            info = path.lstat()
+        except OSError:
+            continue  # Removed by someone else since the listing.
+        if stat.S_ISREG(info.st_mode):
+            previews.append((info.st_mtime_ns, path.name, path))
+    for _, _, stale in sorted(previews)[:-keep]:
         stale.unlink(missing_ok=True)
 
 
@@ -278,25 +284,30 @@ def _mean_holdout_psnr(
     with torch.no_grad():
         for frame in eval_frames:
             target = load_frame_tensor_cuda(frame["path"], frame["w"], frame["h"], device=device)
-            renders, _ = _render_frame(
+            renders = _render_frame(
                 params, frame, sh_degree=sh_degree, rasterize_mode=rasterize_mode
-            )
+            )[0]
             scores.append(_psnr(renders[0], target[0]))
+            del target, renders  # Otherwise they overlap the next frame's allocation.
     return round(sum(scores) / len(scores), 2)
 
 
 def _splat_tensors_are_consistent(params: Any, optimizers: dict[str, Any]) -> bool:
-    """True when an interrupted densification left every parameter and optimizer the same length."""
+    """True when an interrupted densification left every parameter with complete, matching Adam state."""
     count = params["means"].shape[0]
+    if set(params.keys()) != set(optimizers):
+        return False
     for name, optimizer in optimizers.items():
         param = params[name]
-        if param.shape[0] != count or optimizer.param_groups[0]["params"][0] is not param:
+        owned = [p for group in optimizer.param_groups for p in group["params"]]
+        if param.shape[0] != count or len(owned) != 1 or owned[0] is not param:
             return False
-        state = optimizer.state.get(param)
-        if not state or any(
-            key != "step" and value.shape[0] != count for key, value in state.items()
-        ):
+        state = optimizer.state.get(param) or {}
+        if "step" not in state:
             return False
+        for moment in ("exp_avg", "exp_avg_sq"):
+            if moment not in state or tuple(state[moment].shape) != tuple(param.shape):
+                return False
     return True
 
 
@@ -319,16 +330,20 @@ def _export_full_ply(params: Any, norm_scale: float, path: Path) -> None:
         )
 
     torch.cuda.empty_cache()
-    with torch.no_grad():
-        out_of_memory = False
-        try:
-            _export({name: params[name].detach() for name in params})
-        except torch.cuda.OutOfMemoryError:
-            out_of_memory = True
-        # Retry outside `except`: the live traceback would keep the failed GPU tensors allocated.
-        if out_of_memory:
-            torch.cuda.empty_cache()
-            _export({name: params[name].detach().cpu() for name in params})
+    try:
+        with torch.no_grad():
+            out_of_memory = False
+            try:
+                _export({name: params[name].detach() for name in params})
+            except torch.cuda.OutOfMemoryError:
+                out_of_memory = True
+            # Retry outside `except`: the live traceback would keep the failed GPU tensors allocated.
+            if out_of_memory:
+                torch.cuda.empty_cache()
+                _export({name: params[name].detach().cpu() for name in params})
+    except BaseException:
+        path.unlink(missing_ok=True)  # A truncated PLY must not pass for a result.
+        raise
 
 
 def run_gsplat_training(
@@ -441,12 +456,19 @@ def run_gsplat_training(
         for opt in optimizers.values():
             opt.zero_grad(set_to_none=True)
 
+    def _step_optimizers() -> None:
+        for opt in optimizers.values():
+            opt.step()
+            opt.zero_grad(set_to_none=True)
+        means_scheduler.step()
+
     def _evaluate(completed_steps: int) -> None:
         nonlocal eval_psnr, last_eval_step
         last_eval_step = completed_steps
+        eval_psnr = None  # A failed evaluation must not report the previous score as current.
         out_of_memory = False
         try:
-            eval_psnr = _mean_holdout_psnr(
+            score = _mean_holdout_psnr(
                 params,
                 eval_frames,
                 sh_degree=min(3, max(0, completed_steps - 1) // 1000),
@@ -458,6 +480,10 @@ def run_gsplat_training(
         if out_of_memory:
             torch.cuda.empty_cache()
             _warn(f"CUDA out of memory during held-out evaluation at step {completed_steps}; skipped it")
+        elif math.isfinite(score):
+            eval_psnr = score
+        else:
+            _warn(f"Held-out evaluation at step {completed_steps} was not a finite number; skipped it")
 
     for step in range(iters):
         if cancel_ev is not None and cancel_ev.is_set():
@@ -471,7 +497,7 @@ def run_gsplat_training(
         sh_deg = min(3, step // 1000)
         gt = renders = info = l1 = ssim_loss = opacity_reg = scale_reg = loss = None
         out_of_memory = False
-        densifying = False
+        phase = "forward"
         try:
             gt = load_frame_tensor_cuda(fr["path"], fr["w"], fr["h"], device=device)
             renders, info = _render_frame(
@@ -488,12 +514,9 @@ def run_gsplat_training(
             finite = bool(torch.isfinite(loss))
             if finite:
                 loss.backward()
-                for name, opt in optimizers.items():
-                    opt.step()
-                    opt.zero_grad(set_to_none=True)
-                    if name == "means":
-                        means_scheduler.step()
-                densifying = True
+                phase = "optimizer"
+                _step_optimizers()
+                phase = "strategy"
                 strategy.step_post_backward(
                     params,
                     optimizers,
@@ -510,7 +533,14 @@ def run_gsplat_training(
             gt = renders = info = l1 = ssim_loss = opacity_reg = scale_reg = loss = None
             _zero_grads()
             torch.cuda.empty_cache()
-            if densifying and not _splat_tensors_are_consistent(params, optimizers):
+            if phase == "optimizer":
+                # Some parameters or Adam moments may already have moved, so this state is not
+                # safe to train on or save.
+                raise RuntimeError(
+                    f"CUDA out of memory while updating splats at step {step + 1}; "
+                    "lower maxSplats or maxResolution"
+                )
+            if phase == "strategy" and not _splat_tensors_are_consistent(params, optimizers):
                 raise RuntimeError(
                     f"CUDA out of memory while adding splats at step {step + 1}; "
                     "lower maxSplats or maxResolution"
@@ -584,7 +614,10 @@ def run_gsplat_training(
                 max_splats=preview_max_splats,
             )
             on_preview_splat(prev_path, done)
-            prune_preview_plys(output_dir)
+            try:
+                prune_preview_plys(output_dir)
+            except Exception as exc:
+                _warn(f"Could not delete old preview files: {exc}")
 
         checkpoint_due = (
             callable(on_checkpoint)

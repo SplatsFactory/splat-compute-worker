@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import math
@@ -175,31 +176,63 @@ def test_oom_during_densification_aborts_only_if_splat_tensors_were_left_mismatc
         harness.run(6)
 
 
+class _Param:
+    def __init__(self, *shape: int):
+        self.shape = shape
+
+
+def _optimizer(param: _Param, state: dict[str, Any]) -> Any:
+    return types.SimpleNamespace(param_groups=[{"params": [param]}], state={param: state})
+
+
+def _adam_state(*shape: int, **overrides: Any) -> dict[str, Any]:
+    return {"step": 1, "exp_avg": _Param(*shape), "exp_avg_sq": _Param(*shape), **overrides}
+
+
 def test_splat_tensor_consistency_check():
-    def _tensor(rows: int) -> Any:
-        return types.SimpleNamespace(shape=(rows, 3))
+    def _check(param: _Param, state: dict[str, Any]) -> bool:
+        means = _Param(5, 3)
+        params = {"means": means, "shN": param}
+        optimizers = {"means": _optimizer(means, _adam_state(5, 3)), "shN": _optimizer(param, state)}
+        return gsplat_trainer._splat_tensors_are_consistent(params, optimizers)
 
-    class _Param:
-        def __init__(self, rows: int):
-            self.shape = (rows, 3)
+    assert _check(_Param(5, 15, 3), _adam_state(5, 15, 3))
+    assert not _check(_Param(4, 15, 3), _adam_state(4, 15, 3))
+    assert not _check(_Param(5, 15, 3), _adam_state(4, 15, 3))
+    # Same row count, wrong trailing shape.
+    assert not _check(_Param(5, 15, 3), _adam_state(5, 15, 3, exp_avg_sq=_Param(5, 3)))
+    # Adam creates `step`, `exp_avg` and `exp_avg_sq` in turn, so an OOM can leave any prefix.
+    assert not _check(_Param(5, 15, 3), {})
+    assert not _check(_Param(5, 15, 3), {"step": 1})
+    assert not _check(_Param(5, 15, 3), {"step": 1, "exp_avg": _Param(5, 15, 3)})
 
-    def _setup(rows: int, state_rows: int) -> tuple[dict[str, Any], dict[str, Any]]:
-        params = {"means": _Param(5), "scales": _Param(rows)}
-        optimizers = {
-            name: types.SimpleNamespace(
-                param_groups=[{"params": [param]}],
-                state={param: {"step": 1, "exp_avg": _tensor(state_rows)}},
-            )
-            for name, param in params.items()
-        }
-        return params, optimizers
+    means = _Param(5, 3)
+    stale = {"means": _optimizer(_Param(5, 3), _adam_state(5, 3))}
+    assert not gsplat_trainer._splat_tensors_are_consistent({"means": means}, stale)
 
-    assert gsplat_trainer._splat_tensors_are_consistent(*_setup(5, 5))
-    assert not gsplat_trainer._splat_tensors_are_consistent(*_setup(4, 5))
-    assert not gsplat_trainer._splat_tensors_are_consistent(*_setup(5, 4))
-    params, optimizers = _setup(5, 5)
-    optimizers["scales"].param_groups[0]["params"] = [_Param(5)]
-    assert not gsplat_trainer._splat_tensors_are_consistent(params, optimizers)
+
+@pytest.mark.parametrize("failing_call", [1, 3, 6, 6 * 4 + 2])
+def test_oom_inside_optimizer_updates_ends_the_run_cleanly(
+    harness: _Harness, monkeypatch, failing_call: int
+):
+    """Covers Adam's first allocation, between optimizers, the last optimizer, and a later step."""
+    adam = harness.torch.optim.Adam
+    original = adam.step
+    calls = iter(range(1, 1_000_000))
+
+    def _step(self: Any) -> None:
+        if next(calls) == failing_call:
+            raise harness.oom()
+        original(self)
+
+    monkeypatch.setattr(adam, "step", _step)
+    completed_steps = (failing_call - 1) // 6
+    with pytest.raises(RuntimeError, match=f"while updating splats at step {completed_steps + 1}"):
+        harness.run(10)
+    # The learning rate and strategy only move for steps where all six optimizers finished.
+    assert harness.trace["step_order"].count("sched") == completed_steps
+    assert len(harness.trace["post_backward_lrs"]) == completed_steps
+    assert not (harness.out / "final.ply").exists()
 
 
 def test_final_export_retries_from_host_memory_after_oom(harness: _Harness):
@@ -215,6 +248,35 @@ def test_final_export_retries_from_host_memory_after_oom(harness: _Harness):
     harness.gsplat.export_splats = _export
     assert harness.run(3)["finalPly"].read_bytes() == b"ply"
     assert len(attempts) == 2
+
+
+def test_interrupted_final_export_leaves_no_partial_file(harness: _Harness):
+    def _export(*args: Any, save_to: str, **kwargs: Any) -> None:
+        Path(save_to).write_bytes(b"half")
+        raise OSError("No space left on device")
+
+    harness.gsplat.export_splats = _export
+    with pytest.raises(OSError, match="No space"):
+        harness.run(3)
+    assert not (harness.out / "final.ply").exists()
+
+
+def test_failed_or_non_finite_evaluation_clears_the_old_score(harness: _Harness, monkeypatch):
+    scores = iter([20.0, math.nan, harness.oom(), math.inf])
+
+    def _score(*args: Any, **kwargs: Any) -> float:
+        score = next(scores)
+        if isinstance(score, Exception):
+            raise score
+        return score
+
+    monkeypatch.setattr(gsplat_trainer, "_mean_holdout_psnr", _score)
+    outcome = harness.run(8, eval_split_every=4, eval_interval=2)
+    assert {p["currentStep"]: p.get("evalPsnr") for p in harness.progress} == {
+        1: None, 2: 20.0, 4: None, 6: None, 8: None
+    }
+    assert outcome["evalPsnr"] is None
+    assert len(harness.warnings) == 3
 
 
 def test_eval_split_holds_frames_out_and_reports_psnr(harness: _Harness):
@@ -277,6 +339,41 @@ def test_preview_pruning_goes_by_write_time_not_step(tmp_path: Path):
     ]
 
 
+def test_preview_pruning_survives_concurrent_removal_and_odd_files(tmp_path: Path, monkeypatch):
+    for index in range(4):
+        path = tmp_path / f"preview_step_{index:06d}.ply"
+        path.write_bytes(b"x")
+        os.utime(path, (index, index))
+    (tmp_path / "preview_step_link.ply").symlink_to(tmp_path / "elsewhere")
+    (tmp_path / "preview_step_dir.ply").mkdir()
+    original = Path.lstat
+
+    def _vanishes(self: Path) -> os.stat_result:
+        if self.name == "preview_step_000003.ply":
+            self.unlink(missing_ok=True)
+        return original(self)
+
+    monkeypatch.setattr(Path, "lstat", _vanishes)
+    gsplat_trainer.prune_preview_plys(tmp_path)
+    monkeypatch.undo()
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "preview_step_000001.ply",
+        "preview_step_000002.ply",
+        "preview_step_dir.ply",
+        "preview_step_link.ply",
+    ]
+
+
+def test_preview_pruning_errors_only_warn(harness: _Harness, monkeypatch):
+    def _fail(output_dir: Path) -> None:
+        raise PermissionError("read-only file system")
+
+    monkeypatch.setattr(gsplat_trainer, "prune_preview_plys", _fail)
+    outcome = harness.run(5, preview_interval=2, on_preview_splat=lambda path, step: None)
+    assert outcome["finalPly"].is_file()
+    assert len(harness.warnings) == 2 and "read-only" in harness.warnings[0]
+
+
 def test_checkpoint_hook_runs_on_interval_but_not_on_the_last_step(harness: _Harness):
     seen: list[tuple[int, bool, dict[str, Any]]] = []
     harness.run(
@@ -301,22 +398,102 @@ def test_failing_checkpoint_hook_does_not_stop_training(harness: _Harness):
 # --- Drop-box --------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "bad",
-    [None, "", "  ", 7, "relative/dir", "/", "/a/../b", "/a/..", "/a/./b", "/a//b", "//a", "/a\0b"],
-)
+def _mounts(path: Path, *entries: tuple[str, Path, str]) -> None:
+    lines = [
+        f"{device} {str(mount).replace(' ', chr(92) + '040')} {fs_type} rw 0 0"
+        for device, mount, fs_type in entries
+    ]
+    path.write_text("\n".join(lines) + "\n")
+
+
+@pytest.fixture
+def drive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A folder that `/proc/mounts` lists as a live Google Drive mount."""
+    root = tmp_path / "content drive"
+    root.mkdir()
+    table = tmp_path / "mounts"
+    _mounts(table, ("overlay", Path("/"), "overlay"), ("drive", root, "fuse.drive"))
+    monkeypatch.setattr(dbx, "PROC_MOUNTS", table)
+    return root
+
+
+def _unmount(tmp_path: Path) -> None:
+    _mounts(tmp_path / "mounts", ("overlay", Path("/"), "overlay"))
+
+
+INVALID_DIRECTORIES = [
+    None, "", "  ", 7, "relative/dir", "/", "/a/../b", "/a/..", "/a/./b", "/a//b", "/a//", "//a", "/a\0b",
+]
+
+
+@pytest.mark.parametrize("bad", INVALID_DIRECTORIES)
 def test_dropbox_directory_rejects_unsafe_paths(bad: Any):
     with pytest.raises(ValueError):
         dbx.validate_dropbox_directory(bad)
 
 
-def test_parse_dropbox_defaults_and_validation():
-    assert dbx.parse_dropbox(None) is None
-    parsed = dbx.parse_dropbox({"directory": "/content/drive/MyDrive/Splats Factory/Jobs/j1/"})
-    assert parsed == dbx.DriveDropbox(Path("/content/drive/MyDrive/Splats Factory/Jobs/j1"))
-    for bad in ([], {"directory": "/a", "checkpointIntervalSteps": -1}, {"directory": "/a", "selfUnassignGraceSeconds": True}):
+@pytest.mark.parametrize(
+    ("raw", "valid"),
+    [
+        ({"directory": "/content/drive/MyDrive/Splats Factory/Jobs/j1/"}, True),
+        ({"directory": "/a", "sceneName": None, "attemptID": None}, True),
+        ({"directory": "/a", "checkpointIntervalSteps": 0, "selfUnassignGraceSeconds": 9}, True),
+        *(({"directory": bad}, False) for bad in INVALID_DIRECTORIES),
+        ([], False),
+        ({}, False),
+        ({"directory": "/a", "surprise": 1}, False),
+        ({"directory": "/a", "checkpointIntervalSteps": -1}, False),
+        ({"directory": "/a", "checkpointIntervalSteps": None}, False),
+        ({"directory": "/a", "selfUnassignGraceSeconds": True}, False),
+        ({"directory": "/a", "sceneName": 5}, False),
+        ({"directory": "/a", "attemptID": ["x"]}, False),
+    ],
+)
+def test_parse_dropbox_agrees_with_the_contract_schema(raw: Any, valid: bool):
+    assert (_validate_def(_load_json(SCHEMA_PATH), "DriveDropbox", raw) == []) == valid
+    if valid:
+        assert dbx.parse_dropbox(raw).directory == Path(raw["directory"])
+    else:
         with pytest.raises(ValueError):
-            dbx.parse_dropbox(bad)
+            dbx.parse_dropbox(raw)
+
+
+def test_only_a_live_google_drive_mount_counts(tmp_path: Path, drive: Path):
+    table, root = tmp_path / "mounts", ("overlay", Path("/"), "overlay")
+    assert dbx.is_on_google_drive(drive / "MyDrive" / "new folder")
+    assert not dbx.is_on_google_drive(tmp_path)
+    assert not dbx.is_on_google_drive(tmp_path / "content drive2")
+    for fs_type in ("tmpfs", "fuse.sshfs", "ext4"):
+        _mounts(table, root, ("other", drive, fs_type))
+        assert not dbx.is_on_google_drive(drive / "job")
+    # Something mounted over Drive, at the same point or deeper, hides it.
+    _mounts(table, root, ("drive", drive, "fuse.drive"), ("tmpfs", drive, "tmpfs"))
+    assert not dbx.is_on_google_drive(drive / "job")
+    _mounts(table, root, ("drive", drive, "fuse.drive"), ("tmpfs", drive / "job", "tmpfs"))
+    assert not dbx.is_on_google_drive(drive / "job")
+    table.unlink()
+    assert not dbx.is_on_google_drive(drive / "job")
+
+
+def test_symlinked_destination_folder_is_refused(tmp_path: Path, drive: Path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (drive / "real").mkdir()
+    (drive / "escape").symlink_to(outside)
+    (drive / "inside").symlink_to(drive / "real")
+    final = tmp_path / "final.ply"
+    final.write_bytes(b"x")
+    for name in ("escape", "inside"):
+        events: list[dict[str, Any]] = []
+        assert not _sync_final(dbx.DriveDropbox(drive / name / "job"), final, events)
+        assert "symbolic link" in events[-1]["detail"]
+    assert not list(outside.iterdir()) and not list((drive / "real").iterdir())
+
+
+def _sync_final(box: dbx.DriveDropbox, final: Path, events: list[dict[str, Any]]) -> bool:
+    return dbx.sync_final_artifacts(
+        box, [("splat-ply", final)], job_id="j", stage="train", metrics={}, emit_fn=events.append
+    )
 
 
 def test_atomic_copy_never_leaves_a_partial_file(tmp_path: Path, monkeypatch):
@@ -327,7 +504,7 @@ def test_atomic_copy_never_leaves_a_partial_file(tmp_path: Path, monkeypatch):
     source.write_bytes(payload)
 
     def _broken_fsync(fd: int) -> None:
-        raise OSError(5, "Input/output error")
+        raise OSError(errno.EIO, "Input/output error")
 
     with monkeypatch.context() as patch:
         patch.setattr(dbx.os, "fsync", _broken_fsync)
@@ -336,27 +513,52 @@ def test_atomic_copy_never_leaves_a_partial_file(tmp_path: Path, monkeypatch):
     assert target.read_bytes() == b"old"
     assert [p.name for p in target.parent.iterdir()] == ["a.ply"]
 
+    def _unsupported_fsync(fd: int) -> None:
+        raise OSError(errno.ENOSYS, "Function not implemented")
+
+    monkeypatch.setattr(dbx.os, "fsync", _unsupported_fsync)
     assert dbx.atomic_copy(source, target) == (hashlib.sha256(payload).hexdigest(), len(payload))
     assert target.read_bytes() == payload
 
 
-def test_sync_checkpoint_replaces_latest_and_removes_local_copy(tmp_path: Path):
-    box = dbx.DriveDropbox(tmp_path / "drive" / "job")
-    events: list[dict[str, Any]] = []
+def test_atomic_write_never_follows_a_planted_temp_symlink(tmp_path: Path, monkeypatch):
+    victim = tmp_path / "victim"
+    victim.write_text("keep")
+    source = tmp_path / "source"
+    source.write_text("new")
+    monkeypatch.setattr(dbx.secrets, "token_hex", lambda n: "guessed")
+    planted = tmp_path / ".tmp-guessed-target"
+    planted.symlink_to(victim)
+    with pytest.raises(FileExistsError):
+        dbx.atomic_copy(source, tmp_path / "target")
+    assert victim.read_text() == "keep"
+    assert planted.is_symlink()
+    assert not (tmp_path / "target").exists()
+
+    # A symlink at the destination itself is replaced, not written through.
+    monkeypatch.undo()
+    (tmp_path / "target").symlink_to(victim)
+    dbx.atomic_copy(source, tmp_path / "target")
+    assert victim.read_text() == "keep" and not (tmp_path / "target").is_symlink()
+
+
+def test_checkpoints_replace_the_latest_and_remove_the_local_copy(tmp_path: Path, drive: Path):
+    box = dbx.DriveDropbox(drive / "job")
+    checkpoints = dbx.CheckpointSync(box, lambda event: None)
     for step, body in ((100, b"first"), (200, b"second")):
         local = tmp_path / f"checkpoint_step_{step}.ply"
         local.write_bytes(body)
-        metrics = {"totalSteps": 1000, "splatCount": 42, "psnr": 25.0, "evalPsnr": math.nan}
-        assert dbx.sync_checkpoint(box, local, step, metrics, emit_fn=events.append)
-        assert not local.exists()
+        metrics = {"totalSteps": 1000, "splatCount": 42, "psnr": 25.0, "evalPsnr": None}
+        checkpoints.save(local, step, metrics)
+        assert not local.exists() and not checkpoints.has_unsaved
     assert sorted(p.name for p in box.directory.iterdir()) == [
         "checkpoint_latest.json",
         "checkpoint_latest.ply",
     ]
     assert (box.directory / "checkpoint_latest.ply").read_bytes() == b"second"
     info = json.loads((box.directory / "checkpoint_latest.json").read_text())
-    updated_at = info.pop("updatedAt")
-    assert updated_at.endswith("Z")
+    assert info == checkpoints.saved
+    assert info.pop("updatedAt").endswith("Z")
     assert info == {
         "step": 200,
         "totalSteps": 1000,
@@ -368,119 +570,159 @@ def test_sync_checkpoint_replaces_latest_and_removes_local_copy(tmp_path: Path):
     }
 
 
-def test_unmounted_drive_warns_instead_of_writing_to_the_vm_disk(tmp_path: Path, monkeypatch):
-    monkeypatch.setattr(dbx, "COLAB_DRIVE_ROOT", tmp_path / "drive")
-    box = dbx.DriveDropbox(tmp_path / "drive" / "MyDrive" / "job")
-    local = tmp_path / "checkpoint.ply"
-    local.write_bytes(b"x")
+def test_checkpoint_waits_on_the_vm_while_drive_is_away(tmp_path: Path, drive: Path):
     events: list[dict[str, Any]] = []
-    assert not dbx.sync_checkpoint(box, local, 5, {}, emit_fn=events.append)
-    assert not local.exists()
+    box = dbx.DriveDropbox(drive / "job")
+    checkpoints = dbx.CheckpointSync(box, events.append)
+    _unmount(tmp_path)
+    first, second = tmp_path / "checkpoint_1.ply", tmp_path / "checkpoint_2.ply"
+    first.write_bytes(b"1")
+    checkpoints.save(first, 1, {})
+    assert first.exists() and checkpoints.has_unsaved
+    second.write_bytes(b"2")
+    checkpoints.save(second, 2, {})
+    # Only the newest one is kept, so a long Drive outage cannot fill the disk.
+    assert not first.exists() and second.exists()
+    assert [e["kind"] for e in events] == ["warning", "warning"]
+    assert "not mounted" in events[0]["detail"] and not box.directory.exists()
+
+    _mounts(tmp_path / "mounts", ("drive", drive, "fuse.drive"))
+    checkpoints.retry_unsaved()
+    assert not checkpoints.has_unsaved and not second.exists()
+    assert (box.directory / "checkpoint_latest.ply").read_bytes() == b"2"
+
+
+def test_success_and_failure_markers_never_coexist(tmp_path: Path, drive: Path):
+    box = dbx.DriveDropbox(drive / "job")
     final = tmp_path / "final.ply"
     final.write_bytes(b"x")
-    assert not dbx.sync_final_artifacts(
-        box, [("splat-ply", final)], job_id="j", stage="train", metrics={}, emit_fn=events.append
-    )
-    assert final.exists()
-    assert not (tmp_path / "drive").exists()
-    assert [e["kind"] for e in events] == ["warning", "warning"]
-    assert all("not mounted" in e["detail"] for e in events)
+
+    def _markers() -> set[str]:
+        return {p.name for p in box.directory.iterdir()} & {"DRIVE_DONE", "failure.json"}
+
+    def _fail() -> bool:
+        return dbx.sync_failure_report(
+            box, [], job_id="j", stage="train", error="e", traceback_text="t", checkpoint=None,
+            emit_fn=lambda e: None,
+        )
+
+    assert _sync_final(box, final, []) and _markers() == {"DRIVE_DONE"}
+    assert _fail() and _markers() == {"failure.json"}
+    assert _sync_final(box, final, []) and _markers() == {"DRIVE_DONE"}
+    # An interrupted retry must not still look finished.
+    assert not _sync_final(box, tmp_path / "gone.ply", []) and _markers() == set()
 
 
-def test_failed_final_sync_clears_an_old_drive_done(tmp_path: Path):
-    box = dbx.DriveDropbox(tmp_path / "job")
-    box.directory.mkdir()
-    (box.directory / "DRIVE_DONE").write_text("old")
-    missing = [("splat-ply", tmp_path / "gone.ply")]
-    assert not dbx.sync_final_artifacts(
-        box, missing, job_id="j", stage="train", metrics={}, emit_fn=lambda e: None
-    )
-    assert not (box.directory / "DRIVE_DONE").exists()
+# --- VM handoff ------------------------------------------------------------------------------
+
+
+class _Handoff:
+    def __init__(self, tmp_path: Path, drive: Path, grace: int = 1):
+        self.out = tmp_path / "job_out"
+        self.out.mkdir()
+        self.claim = self.out / "HANDOFF_CLAIM"
+        self.box = dbx.DriveDropbox(drive / "job", self_unassign_grace_seconds=grace)
+        self.box.directory.mkdir()
+        (self.box.directory / "DRIVE_DONE").write_text("{}")
+        self.calls: list[str] = []
+        self.events: list[dict[str, Any]] = []
+
+    def run(self, **hooks: Any) -> str:
+        defaults = {
+            "flush_fn": lambda: self.calls.append("flush"),
+            "unassign_fn": lambda: self.calls.append("unassign"),
+            "poll_seconds": 0.02,
+        }
+        return dbx.wait_for_client_claim_or_unassign(
+            self.box,
+            self.out,
+            marker_name="DRIVE_DONE",
+            emit_fn=self.events.append,
+            **{**defaults, **hooks},
+        )
 
 
 @pytest.fixture
-def mounted(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(dbx, "is_on_mounted_volume", lambda path: True)
+def handoff(tmp_path: Path, drive: Path, monkeypatch: pytest.MonkeyPatch) -> _Handoff:
+    """A finished job whose grace period passes instantly, one fake second per poll."""
+    clock = [0.0]
+    monkeypatch.setattr(dbx.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(dbx.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + 1))
+    return _Handoff(tmp_path, drive)
 
 
-def test_client_ack_keeps_the_vm(tmp_path: Path, mounted):
-    (tmp_path / "CLIENT_ACK").write_text("1")
-    box = dbx.DriveDropbox(tmp_path / "job", self_unassign_grace_seconds=60)
-    result = dbx.wait_for_client_ack_or_unassign(
-        box, tmp_path, emit_fn=lambda e: None, unassign=lambda: pytest.fail("must not unassign")
-    )
-    assert result == "client_acked"
+def _raise(exc: Exception) -> Any:
+    raise exc
 
 
-def test_client_ack_during_the_grace_window(tmp_path: Path, monkeypatch, mounted):
-    box = dbx.DriveDropbox(tmp_path / "job", self_unassign_grace_seconds=60)
-    polls: list[float] = []
-
-    def _sleep(seconds: float) -> None:
-        polls.append(seconds)
-        if len(polls) == 3:
-            (tmp_path / "CLIENT_ACK").write_text("1")
-
-    monkeypatch.setattr(dbx.time, "sleep", _sleep)
-    result = dbx.wait_for_client_ack_or_unassign(
-        box, tmp_path, emit_fn=lambda e: None, unassign=lambda: pytest.fail("must not unassign")
-    )
-    assert result == "client_acked"
-    assert polls == [2.0, 2.0, 2.0]
+@pytest.mark.parametrize("name", ["HANDOFF_CLAIM", "CLIENT_ACK"])
+def test_client_claim_during_the_grace_period_keeps_the_vm(handoff: _Handoff, name: str):
+    (handoff.out / name).write_text("client")
+    assert handoff.run() == "client_claimed"
+    assert handoff.calls == []
+    assert (handoff.out / name).read_text() == "client"
 
 
-def test_grace_expiry_unassigns_once(tmp_path: Path, mounted):
-    calls: list[int] = []
-    box = dbx.DriveDropbox(tmp_path / "job", self_unassign_grace_seconds=1)
-    result = dbx.wait_for_client_ack_or_unassign(
-        box,
-        tmp_path,
-        emit_fn=lambda e: None,
-        poll_seconds=0.05,
-        unassign=lambda: bool(calls.append(1)) or True,
-    )
-    assert (result, calls) == ("self_unassigned", [1])
+def test_client_wins_a_claim_made_at_the_last_moment(handoff: _Handoff, monkeypatch):
+    """The client's file appears after the final poll and before the worker's own create."""
+    original = dbx._open_exclusive
+
+    def _client_first(path: Path) -> int:
+        path.write_text("client")
+        return original(path)
+
+    monkeypatch.setattr(dbx, "_open_exclusive", _client_first)
+    assert handoff.run() == "client_claimed"
+    assert handoff.calls == []
+    assert handoff.claim.read_text() == "client"
 
 
-def test_zero_grace_or_vm_local_folder_never_unassigns(tmp_path: Path, monkeypatch):
-    def _never() -> bool:
-        pytest.fail("must not unassign")
+def test_worker_wins_then_flushes_and_unassigns(handoff: _Handoff):
+    def _flush() -> None:
+        handoff.calls.append("flush")
+        # A client arriving now cannot take the claim.
+        with pytest.raises(FileExistsError):
+            os.open(handoff.claim, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
 
-    events: list[dict[str, Any]] = []
-    off = dbx.DriveDropbox(tmp_path / "job")
-    assert dbx.wait_for_client_ack_or_unassign(off, tmp_path, emit_fn=events.append, unassign=_never) == "disabled"
-    assert events == []
-    monkeypatch.setattr(dbx, "is_on_mounted_volume", lambda path: False)
-    on = dbx.DriveDropbox(tmp_path / "job", self_unassign_grace_seconds=1)
-    assert dbx.wait_for_client_ack_or_unassign(on, tmp_path, emit_fn=events.append, unassign=_never) == "unassign_failed"
-    assert "own disk" in events[0]["detail"]
+    assert handoff.run(flush_fn=_flush) == "self_unassigned"
+    assert handoff.calls == ["flush", "unassign"]
+    assert handoff.claim.read_text() == "worker"
 
 
-def test_flush_then_unassign_order_and_guards():
-    calls: list[str] = []
-    events: list[dict[str, Any]] = []
-
-    def _raise() -> None:
-        raise RuntimeError("boom")
-
-    def _run(**hooks: Any) -> bool:
-        calls.clear()
-        defaults = {
-            "flush_fn": lambda: calls.append("flush"),
-            "unassign_fn": lambda: calls.append("unassign"),
-        }
-        return dbx.flush_drive_and_unassign(emit_fn=events.append, **{**defaults, **hooks})
-
-    assert _run() and calls == ["flush", "unassign"]
-    # Uploads that never finished mean the VM may hold the only copy, so it stays up.
-    assert not _run(flush_fn=_raise) and calls == []
-    assert not _run(unassign_fn=_raise) and calls == ["flush"]
-    # A client that turns up during a long flush keeps the VM.
-    assert not _run(is_claimed=lambda: True) and calls == ["flush"]
-    assert [e["kind"] for e in events] == ["warning", "warning"]
+def test_failed_flush_keeps_the_vm_and_gives_up_the_claim(handoff: _Handoff):
+    assert handoff.run(flush_fn=lambda: _raise(ValueError("flush failed"))) == "unassign_failed"
+    assert handoff.calls == []
+    assert not handoff.claim.exists()
+    assert "left running" in handoff.events[-1]["detail"]
 
 
-def test_default_hooks_call_the_colab_api(monkeypatch):
+def test_failed_unassign_keeps_the_claim_because_drive_is_complete(handoff: _Handoff):
+    assert handoff.run(unassign_fn=lambda: _raise(RuntimeError("no kernel"))) == "unassign_failed"
+    assert handoff.claim.read_text() == "worker"
+
+
+@pytest.mark.parametrize("problem", ["unmounted", "tmpfs", "marker"])
+def test_drive_lost_between_sync_and_unassign_keeps_the_vm(
+    handoff: _Handoff, tmp_path: Path, drive: Path, problem: str
+):
+    if problem == "unmounted":
+        _unmount(tmp_path)
+    elif problem == "tmpfs":
+        _mounts(tmp_path / "mounts", ("tmpfs", drive, "tmpfs"))
+    else:
+        (handoff.box.directory / "DRIVE_DONE").unlink()
+    assert handoff.run() == "unassign_failed"
+    assert handoff.calls == []
+    assert not handoff.claim.exists()
+
+
+def test_zero_grace_disables_unassign(handoff: _Handoff):
+    handoff.box = dbx.DriveDropbox(handoff.box.directory)
+    assert handoff.run() == "disabled"
+    assert handoff.calls == [] and not handoff.claim.exists()
+
+
+def test_default_hooks_call_the_colab_api(handoff: _Handoff, monkeypatch):
     calls: list[str] = []
     colab = types.ModuleType("google.colab")
     colab.drive = types.SimpleNamespace(flush_and_unmount=lambda timeout_ms: calls.append("flush"))
@@ -489,11 +731,18 @@ def test_default_hooks_call_the_colab_api(monkeypatch):
     google.colab = colab
     monkeypatch.setitem(sys.modules, "google", google)
     monkeypatch.setitem(sys.modules, "google.colab", colab)
-    assert dbx.flush_drive_and_unassign(emit_fn=lambda e: None)
-    assert calls == ["flush", "unassign"]
+    result = dbx.wait_for_client_claim_or_unassign(
+        handoff.box, handoff.out, marker_name="DRIVE_DONE", emit_fn=handoff.events.append
+    )
+    assert (result, calls) == ("self_unassigned", ["flush", "unassign"])
 
 
 # --- run_job_dir wiring ----------------------------------------------------------------------
+
+
+def _read_events(out_dir: Path) -> list[dict[str, Any]]:
+    path = out_dir / "events.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
 
 def _run_cli(tmp_path: Path, submission: dict[str, Any]) -> tuple[int, list[dict[str, Any]], Path]:
@@ -504,11 +753,46 @@ def _run_cli(tmp_path: Path, submission: dict[str, Any]) -> tuple[int, list[dict
     code = kernels_cli.run_job_dir(
         job_dir=job_dir, output_dir=out_dir, done_file=out_dir / "DONE"
     )
-    events = [json.loads(line) for line in (out_dir / "events.jsonl").read_text().splitlines()]
+    events = _read_events(out_dir)
     schema = _load_json(SCHEMA_PATH)
     for event in events:
         assert not _validate_def(schema, "KernelNDJSONEvent", event), event
     return code, events, out_dir
+
+
+@pytest.fixture
+def waited(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Markers the CLI offered to release the VM for; DONE and the marker must already exist."""
+    markers: list[str] = []
+
+    def _wait(box: dbx.DriveDropbox, output_dir: Path, *, marker_name: str, emit_fn: Any) -> str:
+        assert (output_dir / "DONE").is_file()
+        assert (box.directory / marker_name).is_file()
+        assert _read_events(output_dir)[-1]["kind"] in {"finished", "failed"}
+        assert not (output_dir / "HANDOFF_CLAIM").exists()
+        assert not (output_dir / "CLIENT_ACK").exists()
+        markers.append(marker_name)
+        return "client_claimed"
+
+    monkeypatch.setattr(kernels_cli, "wait_for_client_claim_or_unassign", _wait)
+    return markers
+
+
+def _fake_stage(final: str, kind: str = "splat-ply", error: str | None = None) -> Any:
+    def _stage(sub: dict[str, Any], *, output_dir: Path, emit_fn: Any, **kwargs: Any) -> dict[str, Any]:
+        for phase, name, artifact_kind in (
+            ("training", "preview_step_000100.ply", "preview-splat"),
+            ("exporting", final, kind),
+        ):
+            if error is not None and phase == "exporting":
+                raise RuntimeError(error)
+            (output_dir / name).write_bytes(name.encode())
+            report = {"kind": artifact_kind, "label": name, "remotePath": str(output_dir / name)}
+            emit_fn({"kind": "artifact", "phase": phase, "remoteArtifact": report})
+        emit_fn({"kind": "finished", "phase": "completed", "detail": "done"})
+        return {"splatCount": 7, "psnr": 28.5, "cancelled": False, "finalPly": output_dir / final}
+
+    return _stage
 
 
 @pytest.mark.parametrize(
@@ -519,32 +803,23 @@ def _run_cli(tmp_path: Path, submission: dict[str, Any]) -> tuple[int, list[dict
         ("refine", "splat-ply", "refined.ply"),
     ],
 )
-def test_every_stage_delivers_to_drive_then_waits(
-    tmp_path: Path, monkeypatch, stage: str, kind: str, filename: str
+def test_every_stage_delivers_to_drive_then_finishes_then_waits(
+    tmp_path: Path, drive: Path, monkeypatch, waited: list[str], stage: str, kind: str, filename: str
 ):
-    drive = tmp_path / "drive" / "job-1"
+    folder = drive / "job-1"
+    monkeypatch.setattr(kernels_cli, f"run_{stage}_job", _fake_stage(filename, kind))
+    original = kernels_cli.sync_final_artifacts
 
-    def _stage(sub: dict[str, Any], *, output_dir: Path, emit_fn: Any, **kwargs: Any) -> dict[str, Any]:
-        for phase, name, artifact_kind in (
-            ("training", "preview_step_000100.ply", "preview-splat"),
-            ("exporting", filename, kind),
-        ):
-            (output_dir / name).write_bytes(name.encode())
-            report = {"kind": artifact_kind, "label": name, "remotePath": str(output_dir / name)}
-            emit_fn({"kind": "artifact", "phase": phase, "remoteArtifact": report})
-        return {"splatCount": 7, "psnr": 28.5, "cancelled": False, "finalPly": output_dir / filename}
+    def _sync(*args: Any, **kwargs: Any) -> bool:
+        # A client polling during the copy must see no sign that the job is over.
+        assert "finished" not in {e["kind"] for e in _read_events(tmp_path / "job_out")}
+        assert not (tmp_path / "job_out" / "DONE").exists()
+        return original(*args, **kwargs)
 
-    waited: list[bool] = []
-
-    def _wait(box: dbx.DriveDropbox, output_dir: Path, *, emit_fn: Any) -> str:
-        waited.append((output_dir / "DONE").is_file() and (drive / "DRIVE_DONE").is_file())
-        assert not (output_dir / "CLIENT_ACK").exists()
-        return "client_acked"
-
-    monkeypatch.setattr(kernels_cli, f"run_{stage}_job", _stage)
-    monkeypatch.setattr(kernels_cli, "wait_for_client_ack_or_unassign", _wait)
+    monkeypatch.setattr(kernels_cli, "sync_final_artifacts", _sync)
     (tmp_path / "job_out").mkdir()
-    (tmp_path / "job_out" / "CLIENT_ACK").write_text("left by an earlier job")
+    for stale in ("HANDOFF_CLAIM", "CLIENT_ACK"):
+        (tmp_path / "job_out" / stale).write_text("left by an earlier job")
     code, events, _ = _run_cli(
         tmp_path,
         {
@@ -552,17 +827,17 @@ def test_every_stage_delivers_to_drive_then_waits(
             "jobId": "job-1",
             "attemptId": "a1",
             "driveDropbox": {
-                "directory": str(drive),
+                "directory": str(folder),
                 "selfUnassignGraceSeconds": 5,
                 "sceneName": "Courtyard",
             },
         },
     )
     assert code == 0
-    assert waited == [True]
-    assert sorted(p.name for p in drive.iterdir()) == sorted(["DRIVE_DONE", filename, "manifest.json"])
-    manifest = json.loads((drive / "manifest.json").read_text())
-    done = json.loads((drive / "DRIVE_DONE").read_text())
+    assert waited == ["DRIVE_DONE"]
+    assert sorted(p.name for p in folder.iterdir()) == sorted(["DRIVE_DONE", filename, "manifest.json"])
+    manifest = json.loads((folder / "manifest.json").read_text())
+    done = json.loads((folder / "DRIVE_DONE").read_text())
     assert done == {"completedAt": manifest.pop("completedAt"), "manifest": "manifest.json"}
     assert manifest == {
         "schemaVersion": 1,
@@ -581,42 +856,104 @@ def test_every_stage_delivers_to_drive_then_waits(
             }
         ],
     }
-    assert events[-1]["driveDropboxSynced"] is True
-    assert events[-1]["driveDropboxPath"] == str(drive)
+    assert events[-2]["driveDropboxSynced"] is True
+    assert events[-2]["driveDropboxPath"] == str(folder)
+    assert events[-1]["kind"] == "finished"
 
 
-@pytest.mark.parametrize("failure", ["job", "drive", "config"])
-def test_vm_is_kept_when_results_are_not_on_drive(tmp_path: Path, monkeypatch, failure: str):
-    def _train(sub: dict[str, Any], *, output_dir: Path, emit_fn: Any, **kwargs: Any) -> dict[str, Any]:
-        if failure == "job":
-            raise RuntimeError("diverged")
-        final = output_dir / "final.ply"
-        final.write_bytes(b"ply")
-        report = {"kind": "splat-ply", "label": final.name, "remotePath": str(final)}
-        emit_fn({"kind": "artifact", "phase": "exporting", "remoteArtifact": report})
-        return {}
-
-    monkeypatch.setattr(kernels_cli, "run_train_job", _train)
-    monkeypatch.setattr(
-        kernels_cli, "wait_for_client_ack_or_unassign", lambda *a, **k: pytest.fail("must not wait")
-    )
-    blocker = tmp_path / "blocker"
-    blocker.write_text("a file, so nothing can be created under it")
-    directory = {"job": tmp_path / "ok", "drive": blocker / "job", "config": "../escape"}[failure]
+@pytest.mark.parametrize("failure", ["drive", "config"])
+def test_drive_problems_never_fail_the_job_or_release_the_vm(
+    tmp_path: Path, drive: Path, monkeypatch, waited: list[str], failure: str
+):
+    monkeypatch.setattr(kernels_cli, "run_train_job", _fake_stage("final.ply"))
+    _unmount(tmp_path)
+    directory = str(drive / "job") if failure == "drive" else "../escape"
     code, events, out_dir = _run_cli(
         tmp_path,
-        {"stage": "train", "driveDropbox": {"directory": str(directory), "selfUnassignGraceSeconds": 5}},
+        {"stage": "train", "driveDropbox": {"directory": directory, "selfUnassignGraceSeconds": 5}},
     )
-    assert code == (1 if failure == "job" else 0)
+    assert code == 0 and waited == []
     assert (out_dir / "DONE").is_file()
-    assert ("warning" in {e["kind"] for e in events}) == (failure != "job")
+    assert "warning" in {e["kind"] for e in events}
+    assert events[-1]["kind"] == "finished"
+    assert not list(drive.iterdir())
+
+
+def _failed_job(tmp_path: Path, drive: Path, stage: str = "train") -> tuple[int, list[dict[str, Any]], Path]:
+    return _run_cli(
+        tmp_path,
+        {
+            "stage": stage,
+            "jobId": "job-f",
+            "attemptId": "a1",
+            "driveDropbox": {"directory": str(drive / "job"), "selfUnassignGraceSeconds": 5},
+        },
+    )
+
+
+def test_failed_training_reports_to_drive_then_releases_the_vm(
+    tmp_path: Path, drive: Path, monkeypatch, waited: list[str]
+):
+    failing = _fake_stage("final.ply", error="diverged password=hunter2")
+
+    def _train(sub: dict[str, Any], *, output_dir: Path, checkpoints: Any, **kwargs: Any) -> Any:
+        local = output_dir / "checkpoint_step_000050.ply"
+        local.write_bytes(b"ckpt")
+        checkpoints.save(local, 50, {"totalSteps": 100})
+        return failing(sub, output_dir=output_dir, **kwargs)
+
+    monkeypatch.setattr(kernels_cli, "run_train_job", _train)
+    code, events, _ = _failed_job(tmp_path, drive)
+    assert code == 1 and waited == ["failure.json"]
+    assert events[-1]["kind"] == "failed"
+    assert sorted(p.name for p in (drive / "job").iterdir()) == [
+        "checkpoint_latest.json",
+        "checkpoint_latest.ply",
+        "failure.json",
+        "preview_step_000100.ply",
+    ]
+    raw = (drive / "job" / "failure.json").read_text()
+    report = json.loads(raw)
+    assert "hunter2" not in raw
+    assert report["outcome"] == "failed" and report["error"].startswith("diverged")
+    assert "RuntimeError" in report["traceback"]
+    assert report["checkpoint"]["step"] == 50
+    assert [a["filename"] for a in report["artifacts"]] == ["preview_step_000100.ply"]
+
+
+@pytest.mark.parametrize("reason", ["drive gone", "unsaved checkpoint", "stray result", "other stage"])
+def test_failed_job_keeps_the_vm_when_it_may_hold_the_only_copy(
+    tmp_path: Path, drive: Path, monkeypatch, waited: list[str], reason: str
+):
+    stage = "reconstruct" if reason == "other stage" else "train"
+
+    def _stage(sub: dict[str, Any], *, output_dir: Path, **kwargs: Any) -> Any:
+        if reason == "drive gone":
+            _unmount(tmp_path)
+        elif reason == "unsaved checkpoint":
+            local = output_dir / "checkpoint_step_000050.ply"
+            local.write_bytes(b"ckpt")
+            monkeypatch.setattr(
+                dbx, "atomic_copy", lambda *a: _raise(OSError(errno.EDQUOT, "Drive is full"))
+            )
+            kwargs["checkpoints"].save(local, 50, {})
+        elif reason == "stray result":
+            (output_dir / "gsplat_100.ply").write_bytes(b"never announced")
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(kernels_cli, f"run_{stage}_job", _stage)
+    code, events, out_dir = _failed_job(tmp_path, drive, stage)
+    assert code == 1 and waited == []
+    assert events[-1]["kind"] == "failed" and (out_dir / "DONE").is_file()
+    if reason == "unsaved checkpoint":
+        assert (out_dir / "checkpoint_step_000050.ply").exists()
 
 
 def test_dropbox_can_come_from_the_kernel_job_input(tmp_path: Path, monkeypatch):
     seen: list[Any] = []
 
-    def _train(sub: dict[str, Any], *, dropbox: Any, **kwargs: Any) -> dict[str, Any]:
-        seen.append(dropbox)
+    def _train(sub: dict[str, Any], *, checkpoints: Any, **kwargs: Any) -> dict[str, Any]:
+        seen.append(checkpoints.dropbox)
         return {}
 
     monkeypatch.setattr(kernels_cli, "run_train_job", _train)
@@ -628,8 +965,9 @@ def test_dropbox_can_come_from_the_kernel_job_input(tmp_path: Path, monkeypatch)
     assert seen == [dbx.DriveDropbox(tmp_path / "d", checkpoint_interval_steps=9, attempt_id="a2")]
 
 
-def test_train_job_end_to_end_with_holdout_and_checkpoints(harness: _Harness, tmp_path: Path, monkeypatch):
-    drive = tmp_path / "drive"
+def test_train_job_end_to_end_with_holdout_and_checkpoints(
+    harness: _Harness, tmp_path: Path, drive: Path, monkeypatch
+):
     inputs = tmp_path / "job_inputs"
     model = inputs / "reconstruction" / "sparse" / "0"
     model.mkdir(parents=True)

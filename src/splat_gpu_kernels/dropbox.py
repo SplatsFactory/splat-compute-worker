@@ -12,6 +12,8 @@ import hashlib
 import json
 import math
 import os
+import re
+import secrets
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,10 +22,14 @@ from typing import Any, BinaryIO, Callable, Mapping, Sequence
 from .events import utc_now_iso
 
 COPY_CHUNK_BYTES = 1024 * 1024
-COLAB_DRIVE_ROOT = Path("/content/drive")
-CLIENT_ACK_NAME = "CLIENT_ACK"
+PROC_MOUNTS = Path("/proc/mounts")
+# `google.colab.drive` recognises its own mount by this filesystem type too.
+DRIVE_FS_TYPE_PREFIX = "fuse.drive"
+HANDOFF_CLAIM_NAME = "HANDOFF_CLAIM"
+LEGACY_CLIENT_ACK_NAME = "CLIENT_ACK"
 DRIVE_DONE_NAME = "DRIVE_DONE"
 MANIFEST_NAME = "manifest.json"
+FAILURE_NAME = "failure.json"
 CHECKPOINT_PLY_NAME = "checkpoint_latest.ply"
 CHECKPOINT_JSON_NAME = "checkpoint_latest.json"
 DRIVE_FLUSH_TIMEOUT_MS = 60 * 60 * 1000
@@ -46,67 +52,111 @@ def validate_dropbox_directory(raw: Any) -> Path:
     """Accept only a normalized absolute path with no `.` or `..` segments."""
     if not isinstance(raw, str) or not raw.strip() or "\0" in raw:
         raise ValueError("driveDropbox.directory must be a non-empty path")
-    path = raw.rstrip("/")
+    path = raw.removesuffix("/")
     if not path.startswith("/") or path.startswith("//") or os.path.normpath(path) != path:
         raise ValueError("driveDropbox.directory must be a normalized absolute path without '..'")
     return Path(path)
 
 
 def _non_negative_int(raw: Mapping[str, Any], key: str) -> int:
-    value = raw.get(key)
-    if value is None:
-        return 0
+    value = raw.get(key, 0)
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ValueError(f"driveDropbox.{key} must be an integer >= 0")
     return value
 
 
+def _optional_string(raw: Mapping[str, Any], key: str) -> str | None:
+    value = raw.get(key)
+    if value is not None and not isinstance(value, str):
+        raise ValueError(f"driveDropbox.{key} must be a string")
+    return value
+
+
 def parse_dropbox(raw: Any) -> DriveDropbox | None:
-    """Parse a `driveDropbox` object. Returns None when absent; raises ValueError when invalid."""
+    """Parse a `driveDropbox` object. Returns None when absent; raises ValueError when invalid.
+
+    Accepts exactly what `DriveDropbox` in `contract/protocol.schema.json` accepts.
+    """
     if raw is None:
         return None
     if not isinstance(raw, Mapping):
         raise ValueError("driveDropbox must be an object")
+    allowed = {
+        "directory",
+        "checkpointIntervalSteps",
+        "selfUnassignGraceSeconds",
+        "sceneName",
+        "attemptID",
+    }
+    unknown = sorted(str(key) for key in raw if key not in allowed)
+    if unknown:
+        raise ValueError(f"driveDropbox has unknown fields: {', '.join(unknown)}")
     return DriveDropbox(
         directory=validate_dropbox_directory(raw.get("directory")),
         checkpoint_interval_steps=_non_negative_int(raw, "checkpointIntervalSteps"),
         self_unassign_grace_seconds=_non_negative_int(raw, "selfUnassignGraceSeconds"),
-        scene_name=raw.get("sceneName"),
-        attempt_id=raw.get("attemptID"),
+        scene_name=_optional_string(raw, "sceneName"),
+        attempt_id=_optional_string(raw, "attemptID"),
     )
 
 
-def is_on_mounted_volume(path: Path) -> bool:
-    """True when `path` is on a mount other than `/`, so it outlives this VM's own disk."""
-    for candidate in (path, *path.parents):
-        if candidate != Path(candidate.anchor) and os.path.ismount(candidate):
-            return True
-    return False
+def is_on_google_drive(path: Path) -> bool:
+    """True when `path` resolves into a live Google Drive mount listed in `/proc/mounts`."""
+    try:
+        lines = PROC_MOUNTS.read_text(encoding="utf-8", errors="surrogateescape").splitlines()
+    except OSError:
+        return False
+    real = Path(os.path.realpath(path))
+    best_depth, best_type = -1, ""
+    for line in lines:
+        fields = line.split()
+        if len(fields) < 3:
+            continue
+        # The kernel writes spaces and similar characters in mount points as octal escapes.
+        mount = Path(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), fields[1]))
+        # `>=`: a later mount on the same point hides the earlier one.
+        if mount in (real, *real.parents) and len(mount.parts) >= best_depth:
+            best_depth, best_type = len(mount.parts), fields[2]
+    return best_type.startswith(DRIVE_FS_TYPE_PREFIX)
+
+
+def _check_directory(directory: Path) -> None:
+    if os.path.realpath(directory) != str(directory):
+        raise OSError(errno.ELOOP, "The drop-box path goes through a symbolic link", str(directory))
+    if not is_on_google_drive(directory):
+        raise OSError(errno.ENODEV, "Google Drive is not mounted there", str(directory))
 
 
 def _prepare_directory(directory: Path) -> None:
-    # Without this check mkdir would quietly create a look-alike folder on the VM's own disk.
-    if COLAB_DRIVE_ROOT in (directory, *directory.parents) and not is_on_mounted_volume(directory):
-        raise OSError(errno.ENODEV, "Google Drive is not mounted", str(COLAB_DRIVE_ROOT))
+    # Check first, or mkdir would quietly create a look-alike folder on the VM's own disk.
+    _check_directory(directory)
     directory.mkdir(parents=True, exist_ok=True)
+    _check_directory(directory)
 
 
-def _fsync(handle: BinaryIO) -> None:
-    handle.flush()
+def _fsync(fd: int) -> None:
     try:
-        os.fsync(handle.fileno())
+        os.fsync(fd)
     except OSError as exc:
         # Some FUSE mounts do not implement fsync. Real I/O errors still propagate.
         if exc.errno not in (errno.EINVAL, errno.ENOSYS, errno.ENOTSUP):
             raise
 
 
+def _open_exclusive(path: Path) -> int:
+    """Create `path` for writing; fail if anything, including a symlink, is already there."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    return os.open(path, flags | getattr(os, "O_NOFOLLOW", 0), 0o644)
+
+
 def _write_atomic(destination: Path, fill: Callable[[BinaryIO], None]) -> None:
-    tmp = destination.with_name(f".tmp-{os.getpid()}-{destination.name}")
+    tmp = destination.with_name(f".tmp-{secrets.token_hex(8)}-{destination.name}")
+    fd = _open_exclusive(tmp)
     try:
-        with tmp.open("wb") as handle:
+        with os.fdopen(fd, "wb") as handle:
             fill(handle)
-            _fsync(handle)
+            handle.flush()
+            _fsync(handle.fileno())
         os.replace(tmp, destination)
     except BaseException:
         try:
@@ -114,6 +164,14 @@ def _write_atomic(destination: Path, fill: Callable[[BinaryIO], None]) -> None:
         except OSError:
             pass
         raise
+    try:
+        parent_fd = os.open(destination.parent, os.O_RDONLY)
+    except OSError:
+        return  # Not every filesystem lets a directory be opened for fsync.
+    try:
+        _fsync(parent_fd)
+    finally:
+        os.close(parent_fd)
 
 
 def atomic_copy(source: Path, destination: Path) -> tuple[str, int]:
@@ -158,21 +216,41 @@ def emit_dropbox_warning(emit_fn: EmitFn, detail: str, *, phase: str) -> None:
     emit_fn({"kind": "warning", "phase": phase, "subphase": "drive_dropbox", "detail": detail})
 
 
-def sync_checkpoint(
-    dropbox: DriveDropbox,
-    checkpoint_ply: Path,
-    step: int,
-    metrics: Mapping[str, Any],
-    *,
-    emit_fn: EmitFn,
-) -> bool:
-    """Replace `checkpoint_latest.*` on Drive, then delete the local copy. Never raises."""
-    try:
-        _prepare_directory(dropbox.directory)
-        sha256, byte_count = atomic_copy(checkpoint_ply, dropbox.directory / CHECKPOINT_PLY_NAME)
-        atomic_write_json(
-            dropbox.directory / CHECKPOINT_JSON_NAME,
-            {
+class CheckpointSync:
+    """Keeps `checkpoint_latest.*` on Drive current for one run."""
+
+    def __init__(self, dropbox: DriveDropbox, emit_fn: EmitFn) -> None:
+        self.dropbox = dropbox
+        self.saved: dict[str, Any] | None = None
+        self._emit_fn = emit_fn
+        self._pending: tuple[Path, int, Mapping[str, Any]] | None = None
+
+    @property
+    def has_unsaved(self) -> bool:
+        """True while the newest checkpoint exists only on the VM."""
+        return self._pending is not None
+
+    def save(self, checkpoint_ply: Path, step: int, metrics: Mapping[str, Any]) -> None:
+        """Copy a checkpoint to Drive and delete it locally. Never raises.
+
+        After a Drive error the local file is kept until a newer checkpoint replaces it, so at most
+        one is ever waiting.
+        """
+        previous, self._pending = self._pending, (checkpoint_ply, step, metrics)
+        if previous is not None and previous[0] != checkpoint_ply:
+            _unlink_quietly(previous[0])
+        self.retry_unsaved()
+
+    def retry_unsaved(self) -> None:
+        """Try again to deliver a checkpoint that Drive refused earlier. Never raises."""
+        if self._pending is None:
+            return
+        checkpoint_ply, step, metrics = self._pending
+        directory = self.dropbox.directory
+        try:
+            _prepare_directory(directory)
+            sha256, byte_count = atomic_copy(checkpoint_ply, directory / CHECKPOINT_PLY_NAME)
+            info = {
                 "step": step,
                 "totalSteps": metrics.get("totalSteps"),
                 "splatCount": metrics.get("splatCount"),
@@ -181,27 +259,45 @@ def sync_checkpoint(
                 "psnr": metrics.get("psnr"),
                 "evalPsnr": metrics.get("evalPsnr"),
                 "updatedAt": utc_now_iso(),
-            },
-        )
-    except Exception as exc:
-        emit_dropbox_warning(
-            emit_fn, f"Could not save the step {step} checkpoint to Google Drive: {exc}", phase="training"
-        )
-        return False
-    finally:
-        try:
-            checkpoint_ply.unlink(missing_ok=True)
-        except OSError:
-            pass
+            }
+            atomic_write_json(directory / CHECKPOINT_JSON_NAME, info)
+        except Exception as exc:
+            detail = f"Could not save the step {step} checkpoint to Google Drive: {exc}"
+            emit_dropbox_warning(self._emit_fn, detail, phase="training")
+            return
+        self.saved, self._pending = info, None
+        _unlink_quietly(checkpoint_ply)
+        _emit_log(self._emit_fn, f"Saved the step {step} checkpoint to Google Drive", "training")
+
+
+def _unlink_quietly(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _emit_log(emit_fn: EmitFn, detail: str, phase: str, **fields: Any) -> None:
     emit_fn(
-        {
-            "kind": "log",
-            "phase": "training",
-            "subphase": "drive_dropbox",
-            "detail": f"Saved the step {step} checkpoint to Google Drive",
-        }
+        {"kind": "log", "phase": phase, "subphase": "drive_dropbox", "detail": detail, **fields}
     )
-    return True
+
+
+def _copy_artifacts(directory: Path, artifacts: Sequence[tuple[str, Path]]) -> list[dict[str, Any]]:
+    entries = []
+    for kind, path in artifacts:
+        sha256, byte_count = atomic_copy(path, directory / path.name)
+        entries.append(
+            {"kind": kind, "filename": path.name, "byteCount": byte_count, "sha256": sha256}
+        )
+    return entries
+
+
+def _begin_delivery(directory: Path) -> None:
+    """Drop an earlier attempt's markers so its outcome cannot pass for this one."""
+    _prepare_directory(directory)
+    (directory / DRIVE_DONE_NAME).unlink(missing_ok=True)
+    (directory / FAILURE_NAME).unlink(missing_ok=True)
 
 
 def sync_final_artifacts(
@@ -218,15 +314,9 @@ def sync_final_artifacts(
     try:
         if not artifacts:
             raise ValueError("the job produced no final artifacts")
-        _prepare_directory(directory)
-        # A retry into the same folder must not look finished while its files are being replaced.
-        (directory / DRIVE_DONE_NAME).unlink(missing_ok=True)
-        entries = []
-        for kind, path in artifacts:
-            sha256, byte_count = atomic_copy(path, directory / path.name)
-            entries.append(
-                {"kind": kind, "filename": path.name, "byteCount": byte_count, "sha256": sha256}
-            )
+        _emit_log(emit_fn, "Saving the results to Google Drive", "exporting")
+        _begin_delivery(directory)
+        entries = _copy_artifacts(directory, artifacts)
         completed_at = utc_now_iso()
         atomic_write_json(
             directory / MANIFEST_NAME,
@@ -249,20 +339,60 @@ def sync_final_artifacts(
         )
     except Exception as exc:
         emit_dropbox_warning(
-            emit_fn, f"Could not save the results to Google Drive: {exc}", phase="completed"
+            emit_fn, f"Could not save the results to Google Drive: {exc}", phase="exporting"
         )
         return False
     noun = "artifact" if len(entries) == 1 else "artifacts"
-    emit_fn(
-        {
-            "kind": "log",
-            "phase": "completed",
-            "subphase": "drive_dropbox",
-            "detail": f"Google Drive drop-box synced {len(entries)} {noun}",
-            "driveDropboxSynced": True,
-            "driveDropboxPath": str(directory),
-        }
+    _emit_log(
+        emit_fn,
+        f"Google Drive drop-box synced {len(entries)} {noun}",
+        "exporting",
+        driveDropboxSynced=True,
+        driveDropboxPath=str(directory),
     )
+    return True
+
+
+def sync_failure_report(
+    dropbox: DriveDropbox,
+    artifacts: Sequence[tuple[str, Path]],
+    *,
+    job_id: str,
+    stage: str,
+    error: str,
+    traceback_text: str,
+    checkpoint: Mapping[str, Any] | None,
+    emit_fn: EmitFn,
+) -> bool:
+    """Copy whatever a failed job left, then `failure.json`. Never raises."""
+    directory = dropbox.directory
+    try:
+        _begin_delivery(directory)
+        entries = _copy_artifacts(directory, artifacts)
+        if hasattr(os, "sync"):
+            os.sync()
+        atomic_write_json(
+            directory / FAILURE_NAME,
+            {
+                "schemaVersion": 1,
+                "jobId": job_id,
+                "stage": stage,
+                "outcome": "failed",
+                "sceneName": dropbox.scene_name,
+                "attemptID": dropbox.attempt_id,
+                "failedAt": utc_now_iso(),
+                "error": error,
+                "traceback": traceback_text,
+                "checkpoint": checkpoint,
+                "artifacts": entries,
+            },
+        )
+    except Exception as exc:
+        emit_dropbox_warning(
+            emit_fn, f"Could not save the failure report to Google Drive: {exc}", phase="exporting"
+        )
+        return False
+    _emit_log(emit_fn, "Saved the failure report to Google Drive", "exporting")
     return True
 
 
@@ -278,74 +408,86 @@ def _colab_unassign() -> None:
     runtime.unassign()
 
 
-def flush_drive_and_unassign(
+def flush_drive(
+    directory: Path,
+    marker_name: str,
     *,
     emit_fn: EmitFn,
     flush_fn: Callable[[], None] = _colab_flush,
-    unassign_fn: Callable[[], None] = _colab_unassign,
-    is_claimed: Callable[[], bool] = lambda: False,
 ) -> bool:
-    """Push pending Drive uploads, then release this Colab VM. Never raises.
+    """Push pending Drive uploads and unmount. Returns False, never raises, if Drive is not safe.
 
-    Drive uploads in the background, so if the flush fails the VM may hold the only copy and is
-    kept running. The flush can take minutes, so `is_claimed` is checked again after it.
+    Drive uploads in the background, and Colab's own flush silently succeeds when Drive is not
+    mounted, so the mount and this run's marker file are checked immediately before it.
     """
     try:
+        _check_directory(directory)
+        if not (directory / marker_name).is_file():
+            raise FileNotFoundError(errno.ENOENT, "Missing from Google Drive", marker_name)
         flush_fn()
         if hasattr(os, "sync"):
             os.sync()
     except Exception as exc:
-        emit_dropbox_warning(
-            emit_fn,
-            f"Google Drive did not finish uploading, so the VM was left running: {exc}",
-            phase="completed",
-        )
-        return False
-    if is_claimed():
-        return False
-    try:
-        unassign_fn()
-    except Exception as exc:
-        emit_dropbox_warning(
-            emit_fn, f"The VM may still be running; unassign reported: {exc}", phase="completed"
-        )
+        detail = f"Google Drive did not finish uploading, so the VM was left running: {exc}"
+        emit_dropbox_warning(emit_fn, detail, phase="completed")
         return False
     return True
 
 
-def wait_for_client_ack_or_unassign(
+def wait_for_client_claim_or_unassign(
     dropbox: DriveDropbox,
     output_dir: Path,
     *,
+    marker_name: str,
     emit_fn: EmitFn,
     poll_seconds: float = 2.0,
-    unassign: Callable[[], bool] | None = None,
+    flush_fn: Callable[[], None] = _colab_flush,
+    unassign_fn: Callable[[], None] = _colab_unassign,
 ) -> str:
-    """Wait for `<output_dir>/CLIENT_ACK`; release the VM if nobody claims the results in time.
+    """Give an awake client time to claim the VM, then claim it for the worker and release it.
 
-    Call only after both `DONE` and `DRIVE_DONE` exist. Returns `disabled`, `client_acked`,
-    `self_unassigned`, or `unassign_failed`.
+    Whoever creates `<output_dir>/HANDOFF_CLAIM` exclusively owns the VM's fate. Call only after
+    `DONE` and the Drive marker (`DRIVE_DONE` or `failure.json`) exist. Returns `disabled`,
+    `client_claimed`, `self_unassigned`, or `unassign_failed`.
     """
     grace = dropbox.self_unassign_grace_seconds
     if grace <= 0:
         return "disabled"
-    if not is_on_mounted_volume(dropbox.directory):
-        emit_dropbox_warning(
-            emit_fn,
-            "The drop-box folder is on the VM's own disk, so the VM was left running",
-            phase="completed",
-        )
-        return "unassign_failed"
-    ack = output_dir / CLIENT_ACK_NAME
-    release = unassign or (
-        lambda: flush_drive_and_unassign(emit_fn=emit_fn, is_claimed=ack.exists)
-    )
+    claim = output_dir / HANDOFF_CLAIM_NAME
+    legacy_ack = output_dir / LEGACY_CLIENT_ACK_NAME
     deadline = time.monotonic() + grace
-    while not ack.exists():
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            if release():
-                return "self_unassigned"
-            return "client_acked" if ack.exists() else "unassign_failed"
+    while (remaining := deadline - time.monotonic()) > 0:
+        if os.path.lexists(claim) or legacy_ack.exists():
+            return "client_claimed"
         time.sleep(min(poll_seconds, remaining))
-    return "client_acked"
+
+    try:
+        fd = _open_exclusive(claim)
+    except FileExistsError:
+        return "client_claimed"
+    except OSError as exc:
+        detail = f"Could not claim the VM, so it was left running: {exc}"
+        emit_dropbox_warning(emit_fn, detail, phase="completed")
+        return "unassign_failed"
+    try:
+        os.write(fd, b"worker")
+    except OSError:
+        pass  # Creating the file is the claim; its text only says who won.
+    finally:
+        os.close(fd)
+
+    if legacy_ack.exists():
+        _unlink_quietly(claim)
+        return "client_claimed"
+    if not flush_drive(dropbox.directory, marker_name, emit_fn=emit_fn, flush_fn=flush_fn):
+        # The VM stays up with the results, so let a client claim it and download them.
+        _unlink_quietly(claim)
+        return "unassign_failed"
+    try:
+        unassign_fn()
+    except Exception as exc:
+        # Keep the claim: the request may have gone through, and Drive has everything.
+        detail = f"The VM may still be running; unassign reported: {exc}"
+        emit_dropbox_warning(emit_fn, detail, phase="completed")
+        return "unassign_failed"
+    return "self_unassigned"
