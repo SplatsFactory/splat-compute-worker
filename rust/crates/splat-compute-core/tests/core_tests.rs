@@ -786,6 +786,7 @@ fn test_contract_golden_fixtures_conformance() {
         "valid_train_gsplat.json",
         "valid_refine_water_reflective.json",
         "valid_refine_fill_angles.json",
+        "valid_refine_brushed_repair.json",
     ] {
         let p = fixtures_dir.join(valid_file);
         let raw: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();

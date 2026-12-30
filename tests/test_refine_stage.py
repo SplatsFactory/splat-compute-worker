@@ -25,9 +25,11 @@ from splat_gpu_kernels.reconstruct import (
 from splat_gpu_kernels.refine import (
     DIFIX_REF_HF_REVISION,
     DifixRefEnhancer,
+    build_brush_cameras,
     build_fill_angles_trajectories,
     build_repair_candidate_cameras,
     camera_center_from_w2c,
+    cameras_seeing_region,
     compute_alpha_void_fraction,
     cuda_phase_a_render,
     execute_sequential_refine_rounds,
@@ -123,6 +125,28 @@ def test_colab_bootstrap_rejects_unimplemented_refine_model(tmp_path: Path):
 # ---------------------------------------------------------------------------
 # 2. Pure-Math Unit Tests: SLERP Trajectories, Finite OBB Masking, Alpha Void, Sequential Phases
 # ---------------------------------------------------------------------------
+
+
+def test_brushed_region_is_seen_from_the_brush_and_around_it():
+    lens = {"width": 1280, "height": 720, "fx": 900.0, "fy": 900.0, "cx": 640.0, "cy": 360.0}
+    turned_away = [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]]
+    photos = [
+        {**lens, "worldToCamera": w2c_from_rotation_and_center(turned_away, (0.0, 0.0, 0.5))},
+        {**lens, "worldToCamera": _identity_w2c(-0.5, 0.0, 0.0)},
+    ]
+    region = [{"center": [0.1, 0.0, 3.0], "radius": 0.2}, {"center": [-0.1, 0.0, 3.0], "radius": 0.2}]
+    brushed = [{**lens, "id": f"brush-{i}", "worldToCamera": _identity_w2c(0.0, 0.0, 0.0)} for i in (1, 2)]
+
+    assert cameras_seeing_region(region, photos) == [photos[1]]
+    views = build_brush_cameras(brushed, region, [photos[1]], max_candidates=12)
+    assert len(views) == 12 and len({v["id"] for v in views}) == 12
+    assert [v["id"] for v in views if v["isBrushed"]] == ["brush-1", "brush-2"]
+    for view in views:
+        validate_rigid_w2c_matrix(view["worldToCamera"])
+        if "_side_" in view["id"] or "_up_" in view["id"]:
+            # Turning around the middle of the region keeps it in the same place, at the same distance.
+            middle = [sum(row[i] * v for i, v in enumerate((0.0, 0.0, 3.0, 1.0))) for row in view["worldToCamera"][:3]]
+            assert middle == pytest.approx([0.0, 0.0, 3.0], abs=1e-9)
 
 
 def test_slerp_trajectory_generation_fill_angles():

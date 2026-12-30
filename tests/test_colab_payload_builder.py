@@ -65,6 +65,7 @@ def test_build_colab_payload_is_deterministic_and_excludes_worker_server_modules
     assert "splat_gpu_kernels/refine/ply_io.py" in names
     assert "splat_gpu_kernels/refine/geometry.py" in names
     assert "splat_gpu_kernels/refine/distill.py" in names
+    assert "splat_gpu_kernels/refine/layer.py" in names
     assert "splat_gpu_kernels/refine/pipeline.py" in names
     assert "splat_gpu_kernels/refine/enhancers/base.py" in names
     assert "splat_gpu_kernels/refine/enhancers/difix.py" in names

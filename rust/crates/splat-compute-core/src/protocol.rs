@@ -385,6 +385,17 @@ pub struct RefineConfig {
     pub meters_per_source_unit: Option<f64>,
     pub surface_constraints: Vec<SurfaceConstraint>,
     pub target_cameras: Vec<TargetCamera>,
+    /// What was brushed for repair. Absent means the whole splat.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repair_region: Vec<RepairBall>,
+}
+
+/// A ball in the splat's own PLY coordinates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepairBall {
+    pub center: [f64; 3],
+    pub radius: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1429,6 +1440,46 @@ pub fn validate_refine_config(
         target_cameras.push(cam);
     }
 
+    let raw_region = match obj.get("repairRegion") {
+        None | Some(Value::Null) => &[] as &[Value],
+        Some(Value::Array(arr)) if (1..=2000).contains(&arr.len()) => arr.as_slice(),
+        Some(_) => {
+            return Err(ProtocolError::validation(
+                "refineConfig.repairRegion must be a list of 1..2000 balls",
+            ));
+        }
+    };
+    if !raw_region.is_empty() && (mode != "repair_artifacts" || target_cameras.is_empty()) {
+        return Err(ProtocolError::validation(
+            "refineConfig.repairRegion needs mode='repair_artifacts' and the targetCameras it was brushed from",
+        ));
+    }
+    let mut repair_region = Vec::with_capacity(raw_region.len());
+    for (idx, item) in raw_region.iter().enumerate() {
+        let name = format!("repairRegion[{idx}]");
+        let center = match item.get("center") {
+            Some(Value::Array(c)) if c.len() == 3 => c,
+            _ => {
+                return Err(ProtocolError::validation(format!(
+                    "{name}.center must be 3 numbers"
+                )));
+            }
+        };
+        let mut ball = RepairBall {
+            center: [0.0; 3],
+            radius: require_finite_float(item.get("radius"), &format!("{name}.radius"))?,
+        };
+        for (axis, value) in center.iter().enumerate() {
+            ball.center[axis] = require_finite_float(Some(value), &format!("{name}.center"))?;
+        }
+        if ball.radius <= 0.0 {
+            return Err(ProtocolError::validation(format!(
+                "{name}.radius must be > 0"
+            )));
+        }
+        repair_region.push(ball);
+    }
+
     let has_capture = files.iter().any(|f| f.role == FileRole::Capture);
     let has_recon = files.iter().any(|f| f.role == FileRole::Reconstruction);
     if descriptor.requires_reference_frames && !has_capture {
@@ -1453,6 +1504,7 @@ pub fn validate_refine_config(
         meters_per_source_unit,
         surface_constraints,
         target_cameras,
+        repair_region,
     })
 }
 

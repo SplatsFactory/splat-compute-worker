@@ -405,6 +405,78 @@ def build_repair_candidate_cameras(
     return candidates
 
 
+def build_brush_cameras(
+    brushed: Sequence[dict[str, Any]],
+    region: Sequence[dict[str, Any]],
+    source_cameras: Sequence[dict[str, Any]],
+    *,
+    max_candidates: int = 24,
+) -> list[dict[str, Any]]:
+    """Views of a brushed region: where it was brushed from, on the way to the nearest photo, and to its sides."""
+    total = sum(ball["radius"] ** 3 for ball in region)
+    middle = [sum(b["center"][i] * b["radius"] ** 3 for b in region) / total for i in range(3)]
+    candidates: list[dict[str, Any]] = []
+
+    def add(name: str, w2c: list[list[float]], lens: dict[str, Any], is_brushed: bool) -> None:
+        candidates.append(
+            {
+                "id": name,
+                "worldToCamera": w2c,
+                "width": int(lens["width"]),
+                "height": int(lens["height"]),
+                **{k: float(lens[k]) for k in ("fx", "fy", "cx", "cy")},
+                "nearestRefIndex": find_nearest_camera_index(w2c, source_cameras),
+                "isBrushed": is_brushed,
+            }
+        )
+
+    for lens in brushed:
+        add(lens["id"], [list(row) for row in lens["worldToCamera"]], lens, True)
+    # The person's own views come first, so each one gets some more around it while there is room.
+    moves = [("near", 0.33), ("side", 8.0), ("side", -8.0), ("near", 0.66), ("up", 6.0), ("side", 16.0), ("side", -16.0)]
+    for kind, amount in moves:
+        for lens in brushed:
+            if len(candidates) >= max_candidates:
+                return candidates
+            w2c = lens["worldToCamera"]
+            if kind == "near":
+                photo = source_cameras[find_nearest_camera_index(w2c, source_cameras)]["worldToCamera"]
+                a, b = (camera_center_from_w2c(m) for m in (w2c, photo))
+                qa, qb = (matrix_to_quat_xyzw([m[j][:3] for j in range(3)]) for m in (w2c, photo))
+                turned = quat_xyzw_to_matrix(quat_slerp_xyzw(qa, qb, amount))
+                moved = w2c_from_rotation_and_center(turned, tuple(a[j] + (b[j] - a[j]) * amount for j in range(3)))
+            else:
+                # Turn the camera around the middle of the region.
+                axis = w2c[1][:3] if kind == "side" else w2c[0][:3]
+                half = math.radians(amount) / 2
+                turn = quat_xyzw_to_matrix([*(c * math.sin(half) for c in axis), math.cos(half)])
+                eye = camera_center_from_w2c(w2c)
+                around = _mat3_vec(turn, [eye[j] - middle[j] for j in range(3)])
+                turned = _mat3_mul([w2c[j][:3] for j in range(3)], _mat3_transpose(turn))
+                moved = w2c_from_rotation_and_center(turned, tuple(middle[j] + around[j] for j in range(3)))
+            add(f"{lens['id']}_{kind}_{amount:g}", moved, lens, False)
+    return candidates
+
+
+def cameras_seeing_region(
+    region: Sequence[dict[str, Any]], cameras: Sequence[dict[str, Any]], *, limit: int = 80
+) -> list[dict[str, Any]]:
+    """The cameras that have most of the region in view, the best first."""
+    balls = region[:: max(1, len(region) // 200)]
+
+    def share(cam: dict[str, Any]) -> int:
+        count = 0
+        for ball in balls:
+            at = [*ball["center"], 1.0]
+            x, y, z = (sum(row[i] * at[i] for i in range(4)) for row in cam["worldToCamera"][:3])
+            if z > 0 and 0 <= cam["fx"] * x / z + cam["cx"] < cam["width"] and 0 <= cam["fy"] * y / z + cam["cy"] < cam["height"]:
+                count += 1
+        return count
+
+    ranked = sorted(((share(cam), -i) for i, cam in enumerate(cameras)), reverse=True)
+    return [cameras[-i] for n, i in ranked[:limit] if n > 0]
+
+
 def point_in_surface_obb(
     point: Sequence[float],
     constraint: dict[str, Any],

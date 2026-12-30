@@ -51,16 +51,20 @@ from .reconstruct import (
     undistort_colmap_to_pinhole,
 )
 from .refine import (
+    build_brush_cameras,
     build_fill_angles_trajectories,
     build_repair_candidate_cameras,
+    cameras_seeing_region,
     clear_cuda_cache,
     cuda_eval_holdout,
     cuda_phase_a_render,
     cuda_phase_b_enhance,
     cuda_phase_c_distill,
+    cuda_train_repair_layer,
     execute_sequential_refine_rounds,
     get_cuda_vram_stats,
     load_ply_to_gsplat_params,
+    merge_layer,
     reconcile_matched_holdout_eval,
     reset_cuda_peak_memory_stats,
     run_with_oom_resolution_backoff,
@@ -561,6 +565,7 @@ def run_refine_job(
     surface_constraints = list(cfg.get("surfaceConstraints") or [])
     meters_per_unit = cfg.get("metersPerSourceUnit")
     target_cameras = list(cfg.get("targetCameras") or [])
+    repair_region = list(cfg.get("repairRegion") or [])
 
     if supported_models is not None and model_id not in supported_models:
         raise RuntimeError(
@@ -662,6 +667,10 @@ def run_refine_job(
         rounds_cands = build_fill_angles_trajectories(
             train_frames, target_cameras, rounds=(1.0 / 3.0, 2.0 / 3.0, 1.0)
         )
+    elif repair_region:
+        # Only the brushed area is taught, so only the photos that show it are needed beside it.
+        train_frames = cameras_seeing_region(repair_region, train_frames) or train_frames
+        rounds_cands = [build_brush_cameras(target_cameras, repair_region, train_frames, max_candidates=12)]
     else:
         rounds_cands = [
             build_repair_candidate_cameras(
@@ -877,6 +886,44 @@ def run_refine_job(
         _emit_vram_checkpoint(f"round_{ri}_enhance")
         return enhanced_items
 
+    def _phase_c_layer(ri: int, enhanced_items: list[dict[str, Any]]) -> dict[str, Any]:
+        """Repairs go in as new splats behind the captured ones, which keep their place, shape and color."""
+        nonlocal cpu_params, working_res, global_step
+
+        def _progress(info: dict[str, Any]) -> None:
+            _on_distill_progress(
+                {
+                    **info,
+                    "roundIdx": ri,
+                    "numRounds": num_rounds,
+                    "modelId": model_id,
+                    "activeSplatCount": initial_count + info["activeSplatCount"],
+                    "maxSplatCount": None,
+                    "elapsedSeconds": round(time.monotonic() - t0, 1),
+                }
+            )
+
+        reset_cuda_peak_memory_stats()
+        (layer, visibility, summary), working_res = run_with_oom_resolution_backoff(
+            lambda res: cuda_train_repair_layer(
+                base=cpu_params,
+                sh_degree=sh_deg,
+                real_frames=train_frames,
+                repaired=enhanced_items,
+                region=repair_region,
+                steps=total_steps,
+                max_res=res,
+                on_progress=_progress,
+            ),
+            initial_resolution=working_res,
+            min_resolution=512,
+            on_backoff=lambda o, n: _warn_backoff("repair", o, n),
+        )
+        cpu_params = merge_layer(cpu_params, layer, visibility)
+        global_step += int(summary["steps"])
+        _emit_vram_checkpoint(f"round_{ri}_distill")
+        return summary
+
     def _phase_c(ri: int, enhanced_items: list[dict[str, Any]]) -> dict[str, Any]:
         nonlocal cpu_params, working_res, global_step, real_step_cursor, enhanced_step_cursor
         round_steps = (total_steps - global_step) if ri == num_rounds - 1 else steps_per_round
@@ -952,7 +999,7 @@ def run_refine_job(
         rounds_candidates=rounds_cands,
         render_phase=_phase_a,
         enhance_phase=_phase_b,
-        distill_phase=_phase_c,
+        distill_phase=_phase_c_layer if mode == "repair_artifacts" else _phase_c,
         clear_cache=clear_cuda_cache,
     )
 

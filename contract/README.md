@@ -29,6 +29,7 @@ Consumers validate payloads in two layers:
    - `surfaceConstraints[*].rotationXYZW`: normalized unit quaternion (`|‖q‖ - 1| <= 1e-3`).
    - `targetCameras[*].id`: unique across `targetCameras`.
    - `targetCameras[*].worldToCamera`: row-major 4×4 rigid OpenCV pose with bottom row `[0, 0, 0, 1]` (`tol 1e-5`), orthonormal upper-left 3×3 rotation `R` (`|R^T R - I| <= 1e-3`), and proper handedness `det(R) = +1` (`tol 1e-3`).
+   - `repairRegion`: 1–2000 balls (`center`, `radius`) in the parent PLY's own coordinates, only with `mode == "repair_artifacts"` and at least one `targetCameras` entry (the views it was brushed from). Without it the whole splat is repaired. The result is one ordinary splat: the captured splats first, in their original order with only opacity changed, then the new ones.
    - `refineConfig.model`: must be advertised by the worker (`GET /v1/health` `capabilities.refine`), support `refineConfig.mode`, and have its `requiresReferenceFrames` (`role == "capture"`) and `requiresReconstruction` (`role == "reconstruction"`) satisfied by `files`.
    - Normalized legacy `reconstruct`/`train` submissions normalize `cameraModel` / `cameraModelsByGroup` values to uppercase with underscores (`simple-radial` -> `SIMPLE_RADIAL`) and sort `cameraModelsByGroup` keys.
 
