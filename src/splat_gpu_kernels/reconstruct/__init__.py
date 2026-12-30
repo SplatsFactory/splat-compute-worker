@@ -16,6 +16,7 @@ from .camera_groups import (
     validate_relative_path,
     verify_database_camera_models,
 )
+from .mapping import cluster_stats, clusters_to_keep, require_solver, run_mapping
 from .matching import (
     resolve_match_pairs_file,
     run_custom_pairs_matching,
@@ -35,6 +36,8 @@ __all__ = [
     "IMAGE_EXTENSIONS",
     "build_undistort_camera_options",
     "camera_intrinsics",
+    "cluster_stats",
+    "clusters_to_keep",
     "compute_camera_group_stats",
     "extract_features_compat",
     "extract_features_grouped",
@@ -43,10 +46,12 @@ __all__ = [
     "list_capture_images",
     "locate_sparse_model",
     "normalize_camera_model_name",
+    "require_solver",
     "resolve_camera_grouping",
     "resolve_camera_models_by_group",
     "resolve_match_pairs_file",
     "run_custom_pairs_matching",
+    "run_mapping",
     "run_two_stage_exhaustive_matching",
     "safe_extract_tar",
     "safe_image_path",

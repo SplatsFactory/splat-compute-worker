@@ -17,6 +17,14 @@
       "totalImages": 36,
       "sparsePointCount": 18420,
       "meanReprojectionError": 0.51,
+      "clusters": [
+        {
+          "id": "0",
+          "registeredImages": 36,
+          "sparsePointCount": 18420,
+          "meanReprojectionError": 0.51
+        }
+      ],
       "cameraGroups": [
         {
           "group": "cam-01-wide",

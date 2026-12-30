@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import sqlite3
 import sys
+import tarfile
 import types
 from pathlib import Path
 from typing import Any
@@ -401,6 +402,9 @@ def _make_fake_reconstruct_pycolmap(
         def num_points3D(self) -> int:
             return len(self.points3D)
 
+        def compute_mean_reprojection_error(self) -> float:
+            return 0.5
+
         def write_binary(self, out_dir: str) -> None:
             Path(out_dir).mkdir(parents=True, exist_ok=True)
             (Path(out_dir) / "cameras.bin").write_bytes(b"bin")
@@ -426,6 +430,7 @@ def _make_fake_reconstruct_pycolmap(
     mod.match_image_pairs = lambda db, pairing_options, **kw: trace["match_pairs"].append(
         pairing_options.match_list_path
     )
+    mod.calibrate_view_graph = lambda db: trace["mapped"].append("calibrate") or True
     mod.global_mapping = lambda db, imgs, sparse: (trace["mapped"].append("glomap") or {0: _Model()})
     mod.incremental_mapping = lambda db, imgs, sparse: (trace["mapped"].append("colmap") or {0: _Model()})
     return mod, trace
@@ -518,6 +523,74 @@ def test_reconstruct_emits_camera_groups_and_warns_on_dropped_lens(
     finished = events[-1]
     assert finished["kind"] == "finished"
     assert finished["reconstruction"]["cameraGroups"] == expected_groups
+
+
+class _ClusterModel:
+    points3D: dict[int, Any] = {}
+    images: dict[int, Any] = {}
+    cameras: dict[int, Any] = {}
+
+    def __init__(self, size: int):
+        self.size = size
+
+    def num_reg_images(self) -> int:
+        return self.size
+
+    def num_points3D(self) -> int:
+        return 0
+
+    def compute_mean_reprojection_error(self) -> float:
+        return 0.5
+
+    def write_binary(self, out_dir: str) -> None:
+        (Path(out_dir) / "images.bin").write_text(str(self.size))
+
+    def write_text(self, out_dir: str) -> None:
+        pass
+
+
+@pytest.mark.parametrize(
+    ("sizes", "kept"), [([4, 12, 40, 9], [40, 12]), ([3, 9, 4], [9, 4, 3]), ([10, 9], [10])]
+)
+def test_reconstruct_returns_every_cluster_worth_keeping(tmp_path: Path, monkeypatch, sizes, kept):
+    fake, trace = _make_fake_reconstruct_pycolmap([], registered_subset=set(), cam_models_by_group={})
+    fake.match_sequential = lambda db, **kw: None
+    fake.global_mapping = lambda *_: trace["mapped"].append("glomap") or {
+        i: _ClusterModel(size) for i, size in enumerate(sizes)
+    }
+    monkeypatch.setitem(sys.modules, "pycolmap", fake)
+    monkeypatch.setitem(sys.modules, "numpy", types.ModuleType("numpy"))
+    summary = kernels_cli.run_reconstruct_job(
+        {"reconstructionConfig": {"solver": "glomap", "matcher": "sequential"}},
+        inputs_dir=tmp_path / "inputs",
+        output_dir=tmp_path / "out",
+        emit_fn=lambda event: event,
+        query_gpu_fn=lambda: {},
+    )
+    assert trace["mapped"] == ["calibrate", "glomap"]
+    assert summary["solver"] == "glomap"
+    assert [(c["id"], c["registeredImages"]) for c in summary["clusters"]] == [
+        (str(i), size) for i, size in enumerate(kept)
+    ]
+    with tarfile.open(tmp_path / "out" / "reconstruction-bundle.tar") as tar:
+        files = {m.name: tar.extractfile(m).read().decode() for m in tar if m.isfile()}
+    assert files == {f"sparse/{i}/images.bin": str(size) for i, size in enumerate(kept)}
+
+
+def test_reconstruct_fails_before_matching_when_glomap_is_missing(tmp_path: Path, monkeypatch):
+    fake, trace = _make_fake_reconstruct_pycolmap([], registered_subset=set(), cam_models_by_group={})
+    del fake.global_mapping
+    monkeypatch.setitem(sys.modules, "pycolmap", fake)
+    monkeypatch.setitem(sys.modules, "numpy", types.ModuleType("numpy"))
+    with pytest.raises(RuntimeError, match="GLOMAP was requested"):
+        kernels_cli.run_reconstruct_job(
+            {"reconstructionConfig": {"solver": "glomap"}},
+            inputs_dir=tmp_path / "inputs",
+            output_dir=tmp_path / "out",
+            emit_fn=lambda event: event,
+            query_gpu_fn=lambda: {},
+        )
+    assert trace["extract"] == [] and trace["mapped"] == []
 
 
 # ---------------------------------------------------------------------------

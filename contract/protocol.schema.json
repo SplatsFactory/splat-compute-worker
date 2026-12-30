@@ -898,6 +898,15 @@
         "totalImages": { "type": ["integer", "null"], "minimum": 0 },
         "sparsePointCount": { "type": ["integer", "null"], "minimum": 0 },
         "meanReprojectionError": { "type": ["number", "null"], "minimum": 0 },
+        "clusters": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": { "$ref": "#/$defs/ClusterStats" }
+            },
+            { "type": "null" }
+          ]
+        },
         "cameraGroups": {
           "oneOf": [
             {
@@ -907,6 +916,17 @@
             { "type": "null" }
           ]
         }
+      }
+    },
+    "ClusterStats": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "registeredImages", "sparsePointCount"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "registeredImages": { "type": "integer", "minimum": 0 },
+        "sparsePointCount": { "type": "integer", "minimum": 0 },
+        "meanReprojectionError": { "type": ["number", "null"], "minimum": 0 }
       }
     },
     "EvalTelemetry": {
