@@ -22,14 +22,8 @@ pub const MAX_PUT_CHUNK_BYTES: usize = 8 * 1024 * 1024; // 8 MiB
 pub const DEFAULT_MAX_SPLAT_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
 
 pub const VALID_COORDINATE_SPACES: &[&str] = &["parent-ply-v1"];
-pub const VALID_REFINE_MODES: &[&str] = &[
-    "repair_artifacts",
-    "water_reflective",
-    "fill_angles",
-    "sky_outpaint",
-];
+pub const VALID_REFINE_MODES: &[&str] = &["repair_artifacts"];
 pub const VALID_REFINE_STRENGTHS: &[&str] = &["conservative", "balanced", "aggressive"];
-pub const VALID_SURFACE_KINDS: &[&str] = &["water", "glass"];
 pub const VALID_CAMERA_GROUPINGS: &[&str] = &["single", "auto", "per_folder"];
 pub const VALID_MATCHERS: &[&str] = &["exhaustive", "sequential", "pairs"];
 
@@ -219,35 +213,21 @@ pub fn get_refine_model_descriptor(model_id: &str) -> Option<RefineModelDescript
     match model_id {
         "difix_ref" => Some(RefineModelDescriptor {
             id: "difix_ref".to_string(),
-            modes: vec![
-                "repair_artifacts".to_string(),
-                "water_reflective".to_string(),
-                "fill_angles".to_string(),
-                "sky_outpaint".to_string(),
-            ],
+            modes: vec!["repair_artifacts".to_string()],
             license: "non-commercial".to_string(),
             requires_reference_frames: true,
             requires_reconstruction: true,
         }),
         "genfusion" => Some(RefineModelDescriptor {
             id: "genfusion".to_string(),
-            modes: vec![
-                "repair_artifacts".to_string(),
-                "water_reflective".to_string(),
-                "fill_angles".to_string(),
-            ],
+            modes: vec!["repair_artifacts".to_string()],
             license: "commercial".to_string(),
             requires_reference_frames: true,
             requires_reconstruction: true,
         }),
         "mock" => Some(RefineModelDescriptor {
             id: "mock".to_string(),
-            modes: vec![
-                "repair_artifacts".to_string(),
-                "water_reflective".to_string(),
-                "fill_angles".to_string(),
-                "sky_outpaint".to_string(),
-            ],
+            modes: vec!["repair_artifacts".to_string()],
             license: "commercial".to_string(),
             requires_reference_frames: false,
             requires_reconstruction: false,
@@ -349,18 +329,6 @@ pub struct TrainingConfig {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SurfaceConstraint {
-    pub kind: String,
-    pub center: [f64; 3],
-    #[serde(rename = "rotationXYZW")]
-    pub rotation_xyzw: [f64; 4],
-    #[serde(rename = "halfExtentsXZ")]
-    pub half_extents_xz: [f64; 2],
-    pub thickness_meters: f64,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct TargetCamera {
     pub id: String,
     pub world_to_camera: [[f64; 4]; 4],
@@ -382,8 +350,6 @@ pub struct RefineConfig {
     pub anchor_real_view_weight: f64,
     pub preview_interval_steps: u32,
     pub coordinate_space: String,
-    pub meters_per_source_unit: Option<f64>,
-    pub surface_constraints: Vec<SurfaceConstraint>,
     pub target_cameras: Vec<TargetCamera>,
     /// What was brushed for repair. Absent means the whole splat.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1107,115 +1073,6 @@ pub fn validate_rigid_w2c_matrix(raw: &Value) -> Result<[[f64; 4]; 4], ProtocolE
     Ok(mat)
 }
 
-fn validate_surface_constraint(raw: &Value, idx: usize) -> Result<SurfaceConstraint, ProtocolError> {
-    let obj = raw.as_object().ok_or_else(|| {
-        ProtocolError::validation(format!("surfaceConstraints[{idx}] must be an object"))
-    })?;
-    let kind = obj
-        .get("kind")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    if !VALID_SURFACE_KINDS.contains(&kind.as_str()) {
-        return Err(ProtocolError::validation(format!(
-            "surfaceConstraints[{idx}].kind must be one of {VALID_SURFACE_KINDS:?}, got {kind:?}"
-        )));
-    }
-
-    let raw_center = obj
-        .get("center")
-        .and_then(Value::as_array)
-        .filter(|a| a.len() == 3)
-        .ok_or_else(|| {
-            ProtocolError::validation(format!(
-                "surfaceConstraints[{idx}].center must be a list of 3 finite floats"
-            ))
-        })?;
-    let center = [
-        require_finite_float(Some(&raw_center[0]), &format!("surfaceConstraints[{idx}].center[0]"))?,
-        require_finite_float(Some(&raw_center[1]), &format!("surfaceConstraints[{idx}].center[1]"))?,
-        require_finite_float(Some(&raw_center[2]), &format!("surfaceConstraints[{idx}].center[2]"))?,
-    ];
-
-    let raw_quat = obj
-        .get("rotationXYZW")
-        .and_then(Value::as_array)
-        .filter(|a| a.len() == 4)
-        .ok_or_else(|| {
-            ProtocolError::validation(format!(
-                "surfaceConstraints[{idx}].rotationXYZW must be a list of 4 finite floats"
-            ))
-        })?;
-    let quat = [
-        require_finite_float(
-            Some(&raw_quat[0]),
-            &format!("surfaceConstraints[{idx}].rotationXYZW[0]"),
-        )?,
-        require_finite_float(
-            Some(&raw_quat[1]),
-            &format!("surfaceConstraints[{idx}].rotationXYZW[1]"),
-        )?,
-        require_finite_float(
-            Some(&raw_quat[2]),
-            &format!("surfaceConstraints[{idx}].rotationXYZW[2]"),
-        )?,
-        require_finite_float(
-            Some(&raw_quat[3]),
-            &format!("surfaceConstraints[{idx}].rotationXYZW[3]"),
-        )?,
-    ];
-    let q_norm = (quat[0] * quat[0] + quat[1] * quat[1] + quat[2] * quat[2] + quat[3] * quat[3]).sqrt();
-    if !q_norm.is_finite() || (q_norm - 1.0).abs() > 1e-3 {
-        return Err(ProtocolError::validation(format!(
-            "surfaceConstraints[{idx}].rotationXYZW must be a normalized unit quaternion (norm={q_norm:.6})"
-        )));
-    }
-
-    let raw_extents = obj
-        .get("halfExtentsXZ")
-        .and_then(Value::as_array)
-        .filter(|a| a.len() == 2)
-        .ok_or_else(|| {
-            ProtocolError::validation(format!(
-                "surfaceConstraints[{idx}].halfExtentsXZ must be a list of 2 positive floats"
-            ))
-        })?;
-    let extents = [
-        require_finite_float(
-            Some(&raw_extents[0]),
-            &format!("surfaceConstraints[{idx}].halfExtentsXZ[0]"),
-        )?,
-        require_finite_float(
-            Some(&raw_extents[1]),
-            &format!("surfaceConstraints[{idx}].halfExtentsXZ[1]"),
-        )?,
-    ];
-    if extents[0] <= 0.0 || extents[1] <= 0.0 {
-        return Err(ProtocolError::validation(format!(
-            "surfaceConstraints[{idx}].halfExtentsXZ values must be > 0"
-        )));
-    }
-
-    let thickness = require_finite_float(
-        obj.get("thicknessMeters"),
-        &format!("surfaceConstraints[{idx}].thicknessMeters"),
-    )?;
-    if thickness <= 0.0 || thickness > 100.0 {
-        return Err(ProtocolError::validation(format!(
-            "surfaceConstraints[{idx}].thicknessMeters must be in (0, 100], got {thickness}"
-        )));
-    }
-
-    Ok(SurfaceConstraint {
-        kind,
-        center,
-        rotation_xyzw: quat,
-        half_extents_xz: extents,
-        thickness_meters: thickness,
-    })
-}
-
 fn validate_target_camera(raw: &Value, idx: usize) -> Result<TargetCamera, ProtocolError> {
     let obj = raw.as_object().ok_or_else(|| {
         ProtocolError::validation(format!("targetCameras[{idx}] must be an object"))
@@ -1368,43 +1225,6 @@ pub fn validate_refine_config(
         )));
     }
 
-    let meters_per_source_unit = match obj.get("metersPerSourceUnit") {
-        None | Some(Value::Null) => None,
-        Some(v) => {
-            let scale = require_finite_float(Some(v), "refineConfig.metersPerSourceUnit")?;
-            if scale <= 0.0 {
-                return Err(ProtocolError::validation(
-                    "refineConfig.metersPerSourceUnit must be > 0",
-                ));
-            }
-            Some(scale)
-        }
-    };
-
-    let raw_constraints = match obj.get("surfaceConstraints") {
-        None | Some(Value::Null) => &[] as &[Value],
-        Some(Value::Array(arr)) => arr.as_slice(),
-        Some(_) => {
-            return Err(ProtocolError::validation(
-                "refineConfig.surfaceConstraints must be a list",
-            ));
-        }
-    };
-    if raw_constraints.len() > 64 {
-        return Err(ProtocolError::validation(
-            "refineConfig.surfaceConstraints cannot exceed 64 entries",
-        ));
-    }
-    let mut surface_constraints = Vec::with_capacity(raw_constraints.len());
-    for (idx, item) in raw_constraints.iter().enumerate() {
-        surface_constraints.push(validate_surface_constraint(item, idx)?);
-    }
-    if !surface_constraints.is_empty() && meters_per_source_unit.is_none() {
-        return Err(ProtocolError::validation(
-            "refineConfig.metersPerSourceUnit is required whenever surfaceConstraints are supplied",
-        ));
-    }
-
     let raw_targets = match obj.get("targetCameras") {
         None | Some(Value::Null) => &[] as &[Value],
         Some(Value::Array(arr)) => arr.as_slice(),
@@ -1414,14 +1234,7 @@ pub fn validate_refine_config(
             ));
         }
     };
-    if mode == "fill_angles" {
-        if !(3..=12).contains(&raw_targets.len()) {
-            return Err(ProtocolError::validation(format!(
-                "refineConfig.targetCameras must contain 3..12 pins for mode='fill_angles', got {}",
-                raw_targets.len()
-            )));
-        }
-    } else if raw_targets.len() > 12 {
+    if raw_targets.len() > 12 {
         return Err(ProtocolError::validation(format!(
             "refineConfig.targetCameras cannot exceed 12 entries, got {}",
             raw_targets.len()
@@ -1449,9 +1262,9 @@ pub fn validate_refine_config(
             ));
         }
     };
-    if !raw_region.is_empty() && (mode != "repair_artifacts" || target_cameras.is_empty()) {
+    if !raw_region.is_empty() && target_cameras.is_empty() {
         return Err(ProtocolError::validation(
-            "refineConfig.repairRegion needs mode='repair_artifacts' and the targetCameras it was brushed from",
+            "refineConfig.repairRegion needs the targetCameras it was brushed from",
         ));
     }
     let mut repair_region = Vec::with_capacity(raw_region.len());
@@ -1501,8 +1314,6 @@ pub fn validate_refine_config(
         anchor_real_view_weight,
         preview_interval_steps,
         coordinate_space,
-        meters_per_source_unit,
-        surface_constraints,
         target_cameras,
         repair_region,
     })

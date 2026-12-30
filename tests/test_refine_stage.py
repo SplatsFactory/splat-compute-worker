@@ -26,25 +26,19 @@ from splat_gpu_kernels.refine import (
     DIFIX_REF_HF_REVISION,
     DifixRefEnhancer,
     build_brush_cameras,
-    build_fill_angles_trajectories,
     build_repair_candidate_cameras,
-    camera_center_from_w2c,
     cameras_seeing_region,
     compute_alpha_void_fraction,
     cuda_phase_a_render,
     execute_sequential_refine_rounds,
     get_difix_pipeline_class,
     is_cuda_enhancer_installed,
-    mask_points_in_surface_obb,
-    point_in_surface_obb,
     quat_slerp_xyzw,
     quat_xyzw_to_matrix,
     rasterize_camera_chunked_splats,
     reconcile_matched_holdout_eval,
     resolve_difix_ref_revision,
     run_with_oom_resolution_backoff,
-    select_distill_view_step,
-    should_use_real_view,
     split_holdout_indices,
     validate_rigid_w2c_matrix,
     validate_splat_ply_file,
@@ -149,67 +143,7 @@ def test_brushed_region_is_seen_from_the_brush_and_around_it():
             assert middle == pytest.approx([0.0, 0.0, 3.0], abs=1e-9)
 
 
-def test_slerp_trajectory_generation_fill_angles():
-    src_cam_0 = {
-        "name": "cam0.jpg",
-        "worldToCamera": _identity_w2c(0.0, 0.0, 0.0),
-        "width": 1280,
-        "height": 720,
-        "fx": 900.0,
-        "fy": 900.0,
-        "cx": 640.0,
-        "cy": 360.0,
-    }
-    r_y90 = [
-        [0.0, 0.0, 1.0],
-        [0.0, 1.0, 0.0],
-        [-1.0, 0.0, 0.0],
-    ]
-    src_cam_1 = {
-        "name": "cam1.jpg",
-        "worldToCamera": w2c_from_rotation_and_center(r_y90, (10.0, 0.0, 0.0)),
-        "width": 1280,
-        "height": 720,
-        "fx": 900.0,
-        "fy": 900.0,
-        "cx": 640.0,
-        "cy": 360.0,
-    }
-
-    r_x90 = [
-        [1.0, 0.0, 0.0],
-        [0.0, 0.0, -1.0],
-        [0.0, 1.0, 0.0],
-    ]
-    tgt_0 = {
-        "id": "elevated-1",
-        "worldToCamera": w2c_from_rotation_and_center(r_x90, (0.0, 3.0, 0.0)),
-        "width": 1024,
-        "height": 768,
-        "fx": 800.0,
-        "fy": 800.0,
-        "cx": 512.0,
-        "cy": 384.0,
-    }
-
-    rounds = build_fill_angles_trajectories([src_cam_0, src_cam_1], [tgt_0], rounds=(1.0 / 3.0, 2.0 / 3.0, 1.0))
-    assert len(rounds) == 3
-
-    expected_y = [1.0, 2.0, 3.0]
-    expected_angles_deg = [30.0, 60.0, 90.0]
-    for round_cams, exp_y, exp_deg in zip(rounds, expected_y, expected_angles_deg):
-        assert len(round_cams) == 1
-        c = round_cams[0]
-        assert c["nearestRefIndex"] == 0
-        w2c = validate_rigid_w2c_matrix(c["worldToCamera"])
-        center = camera_center_from_w2c(w2c)
-        assert center == pytest.approx((0.0, exp_y, 0.0), abs=1e-5)
-
-        r = [w2c[i][:3] for i in range(3)]
-        trace = r[0][0] + r[1][1] + r[2][2]
-        angle_deg = math.degrees(math.acos(max(-1.0, min(1.0, (trace - 1.0) * 0.5))))
-        assert angle_deg == pytest.approx(exp_deg, abs=1e-3)
-
+def test_slerp_takes_the_shortest_arc():
     # Shortest-arc SLERP handles antipodal-sign quaternions (-q represents same rotation).
     q_id = (0.0, 0.0, 0.0, 1.0)
     q_neg_id = (0.0, 0.0, 0.0, -1.0)
@@ -219,51 +153,14 @@ def test_slerp_trajectory_generation_fill_angles():
     assert r_mid[1][1] == pytest.approx(1.0, abs=1e-6)
     assert r_mid[2][2] == pytest.approx(1.0, abs=1e-6)
 
-    # Repair candidate builder produces valid poses including surface constraint views.
-    surface_cands = build_repair_candidate_cameras(
-        [src_cam_0, src_cam_1],
-        surface_constraints=[
-            {
-                "kind": "water",
-                "center": [2.0, 0.0, 2.0],
-                "rotationXYZW": [0.0, 0.0, 0.0, 1.0],
-                "halfExtentsXZ": [3.0, 3.0],
-                "thicknessMeters": 0.4,
-            }
-        ],
-    )
-    assert any(c["id"].startswith("surface_") for c in surface_cands)
-    for cand in surface_cands:
-        validate_rigid_w2c_matrix(cand["worldToCamera"])
 
-
-def test_finite_obb_surface_constraint_masking():
-    angle = math.pi / 2.0
-    q_z90 = [0.0, 0.0, math.sin(angle / 2.0), math.cos(angle / 2.0)]
-    constraint = {
-        "kind": "glass",
-        "center": [10.0, 2.0, 0.0],
-        "rotationXYZW": q_z90,
-        "halfExtentsXZ": [2.0, 3.0],
-        "thicknessMeters": 0.5,
-    }
-    meters_per_unit = 0.5
-
-    pts = [
-        (10.0, 2.0, 0.0),
-        (9.4, 3.5, 2.5),
-        (10.0, 5.0, 0.0),
-        (10.0, 2.0, 4.0),
-        (8.5, 2.0, 0.0),
-    ]
-    mask, signed_y = mask_points_in_surface_obb(pts, constraint, meters_per_unit)
-    assert mask == [True, True, False, False, False]
-    assert signed_y[0] == pytest.approx(0.0, abs=1e-6)
-    assert signed_y[1] == pytest.approx(0.6, abs=1e-6)
-    assert signed_y[4] == pytest.approx(1.5, abs=1e-6)
-
-    with pytest.raises(ValueError, match="metersPerSourceUnit"):
-        point_in_surface_obb((0.0, 0.0, 0.0), constraint, 0.0)
+def test_repair_of_the_whole_splat_looks_from_between_the_photos():
+    photo = {"width": 64, "height": 48, "fx": 50.0, "fy": 50.0, "cx": 32.0, "cy": 24.0}
+    photos = [{**photo, "worldToCamera": _identity_w2c(x, 0.0, 0.0)} for x in (0.0, 1.0, 2.0)]
+    views = build_repair_candidate_cameras(photos)
+    assert views
+    for view in views:
+        validate_rigid_w2c_matrix(view["worldToCamera"])
 
 
 def test_alpha_void_detection_and_holdout_split():
@@ -481,7 +378,7 @@ def test_strict_ply_validation_regressions(tmp_path: Path):
         validate_splat_ply_file(p_non_contig)
 
 
-def test_oom_backoff_smaller_active_region_fallback():
+def test_oom_backoff_chunked_camera_fallback():
     tried: list[int] = []
     fallback_calls: list[int] = []
     warned_fallback: list[int] = []
@@ -508,7 +405,7 @@ def test_oom_backoff_smaller_active_region_fallback():
     assert fallback_calls == [512]
     assert warned_fallback == [512]
 
-    with pytest.raises(RuntimeError, match="smaller-active-region/chunked-camera fallback"):
+    with pytest.raises(RuntimeError, match="chunked-camera fallback"):
         run_with_oom_resolution_backoff(
             _always_oom,
             initial_resolution=512,
@@ -617,25 +514,6 @@ def test_distorted_cameras_undistorted_to_pinhole_or_rejected(tmp_path: Path):
         undistort_colmap_to_pinhole(
             FakePycolmapNoUndistort(), sparse_dir, images_dir, tmp_path / "und_fail_1"
         )
-
-
-def test_short_round_bresenham_schedule_uses_enhanced_every_round():
-    global_step = 0
-    for round_idx in range(3):
-        real_count = 0
-        enh_count = 0
-        for local_step in range(50):
-            if should_use_real_view(global_step + local_step, 0.7, has_enhanced_views=True):
-                real_count += 1
-            else:
-                enh_count += 1
-        global_step += 50
-        assert real_count == 35, f"round {round_idx}: expected 35 real steps, got {real_count}"
-        assert enh_count == 15, f"round {round_idx}: expected 15 enhanced steps, got {enh_count}"
-
-    assert all(not should_use_real_view(k, 0.0, has_enhanced_views=True) for k in range(20))
-    assert all(should_use_real_view(k, 1.0, has_enhanced_views=True) for k in range(20))
-    assert all(should_use_real_view(k, 0.5, has_enhanced_views=False) for k in range(20))
 
 
 def test_difix_ref_revision_pin_and_loader_config(monkeypatch):
@@ -965,7 +843,7 @@ def test_oom_backoff_weakref_zero_live_refs_before_retry_and_fallback():
         fb_refs.append(weakref.ref(t))
         raise RuntimeError("CUDA out of memory")
 
-    with pytest.raises(RuntimeError, match="smaller-active-region/chunked-camera fallback"):
+    with pytest.raises(RuntimeError, match="chunked-camera fallback"):
         run_with_oom_resolution_backoff(
             _failing_phase,
             initial_resolution=512,
@@ -1248,46 +1126,6 @@ def test_phase_a_render_fallback_uses_chunked_splats_and_lower_res(tmp_path: Pat
     assert math.isclose(rgb_c.data[0][0][0], 0.4, abs_tol=1e-6)
     assert math.isclose(rgb_c.data[0][0][1], 0.4, abs_tol=1e-6)
     assert math.isclose(alp_c.data[0][0][0], 0.75, abs_tol=1e-6)
-
-
-def test_unbiased_target_pin_supervision_500_steps_70_percent():
-    real_idx = 0
-    enh_idx = 0
-    enh_hits = {i: 0 for i in range(5)}
-    real_hits = {i: 0 for i in range(20)}
-
-    for step in range(500):
-        use_real, view_idx, real_idx, enh_idx = select_distill_view_step(
-            step, real_idx, enh_idx, num_real_views=20, num_enhanced_views=5, anchor_real_view_weight=0.7
-        )
-        if use_real:
-            real_hits[view_idx] += 1
-        else:
-            enh_hits[view_idx] += 1
-
-    assert real_idx == 350
-    assert enh_idx == 150
-    assert enh_hits == {0: 30, 1: 30, 2: 30, 3: 30, 4: 30}
-    assert min(real_hits.values()) == 17 and max(real_hits.values()) == 18
-
-    # Multi-round continuity preserves exact 30 hits per pin.
-    g_cursor = 0
-    r_cursor = 0
-    e_cursor = 0
-    multi_enh_hits = {i: 0 for i in range(5)}
-    for r_steps in (166, 166, 168):
-        r_local = r_cursor
-        e_local = e_cursor
-        for lstep in range(r_steps):
-            use_real, view_idx, r_local, e_local = select_distill_view_step(
-                g_cursor + lstep, r_local, e_local, num_real_views=20, num_enhanced_views=5, anchor_real_view_weight=0.7
-            )
-            if not use_real:
-                multi_enh_hits[view_idx] += 1
-        g_cursor += r_steps
-        r_cursor = r_local
-        e_cursor = e_local
-    assert multi_enh_hits == {0: 30, 1: 30, 2: 30, 3: 30, 4: 30}
 
 
 def test_matched_baseline_and_post_refine_holdout_eval_after_oom_backoff():

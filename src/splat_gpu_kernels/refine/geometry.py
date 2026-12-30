@@ -181,46 +181,6 @@ def _vec_dist(a: Sequence[float], b: Sequence[float]) -> float:
     return math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b)))
 
 
-def _look_at_opencv_w2c(
-    eye: Sequence[float], target: Sequence[float], world_up: Sequence[float] = (0.0, -1.0, 0.0)
-) -> list[list[float]]:
-    """Build an OpenCV worldToCamera matrix (+Z forward, +X right, +Y down) looking from eye to target."""
-    fwd = [target[i] - eye[i] for i in range(3)]
-    fn = math.sqrt(sum(c * c for c in fwd))
-    if fn <= 1e-8:
-        return [
-            [1.0, 0.0, 0.0, -eye[0]],
-            [0.0, 1.0, 0.0, -eye[1]],
-            [0.0, 0.0, 1.0, -eye[2]],
-            [0.0, 0.0, 0.0, 1.0],
-        ]
-    z_axis = [c / fn for c in fwd]
-
-    def _cross(u: Sequence[float], v: Sequence[float]) -> list[float]:
-        return [
-            u[1] * v[2] - u[2] * v[1],
-            u[2] * v[0] - u[0] * v[2],
-            u[0] * v[1] - u[1] * v[0],
-        ]
-
-    up_vec = list(world_up)
-    x_axis = _cross(z_axis, up_vec)
-    xn = math.sqrt(sum(c * c for c in x_axis))
-    if xn <= 1e-6:
-        fallback_up = [1.0, 0.0, 0.0] if abs(z_axis[0]) < 0.9 else [0.0, 0.0, 1.0]
-        x_axis = _cross(z_axis, fallback_up)
-        xn = math.sqrt(sum(c * c for c in x_axis))
-    x_axis = [c / xn for c in x_axis]
-    y_axis = _cross(z_axis, x_axis)
-    yn = math.sqrt(sum(c * c for c in y_axis))
-    y_axis = [c / yn for c in y_axis]
-    r = [x_axis, y_axis, z_axis]
-    if _mat3_det(r) < 0:
-        y_axis = [-c for c in y_axis]
-        r = [x_axis, y_axis, z_axis]
-    return w2c_from_rotation_and_center(r, eye)
-
-
 def find_nearest_camera_index(
     target_w2c: Sequence[Sequence[float]],
     source_cameras: Sequence[dict[str, Any]],
@@ -245,114 +205,17 @@ def find_nearest_camera_index(
     return best_idx
 
 
-def build_fill_angles_trajectories(
-    source_cameras: Sequence[dict[str, Any]],
-    target_cameras: Sequence[dict[str, Any]],
-    rounds: Sequence[float] = (1.0 / 3.0, 2.0 / 3.0, 1.0),
-) -> list[list[dict[str, Any]]]:
-    """Build progressive 2-3 round arcs (33% -> 66% -> 100%) via linear center interp + SLERP."""
-    if not source_cameras:
-        raise ValueError("fill_angles trajectories require at least one solved source camera")
-    if not target_cameras:
-        raise ValueError("fill_angles trajectories require targetCameras")
-
-    pairs: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
-    for tgt in target_cameras:
-        ref_idx = find_nearest_camera_index(tgt["worldToCamera"], source_cameras)
-        pairs.append((ref_idx, source_cameras[ref_idx], tgt))
-
-    round_lists: list[list[dict[str, Any]]] = []
-    for r_idx, frac in enumerate(rounds):
-        frac_clamped = min(1.0, max(0.0, float(frac)))
-        round_cams: list[dict[str, Any]] = []
-        for ref_idx, src, tgt in pairs:
-            c_src = camera_center_from_w2c(src["worldToCamera"])
-            c_tgt = camera_center_from_w2c(tgt["worldToCamera"])
-            c_interp = tuple(
-                (1.0 - frac_clamped) * c_src[i] + frac_clamped * c_tgt[i] for i in range(3)
-            )
-            q_src = matrix_to_quat_xyzw([src["worldToCamera"][i][:3] for i in range(3)])
-            q_tgt = matrix_to_quat_xyzw([tgt["worldToCamera"][i][:3] for i in range(3)])
-            q_interp = quat_slerp_xyzw(q_src, q_tgt, frac_clamped)
-            r_interp = quat_xyzw_to_matrix(q_interp)
-            w2c = w2c_from_rotation_and_center(r_interp, c_interp)
-            round_cams.append(
-                {
-                    "id": f"{tgt['id']}_r{r_idx + 1}",
-                    "targetId": tgt["id"],
-                    "roundIndex": r_idx,
-                    "fraction": frac_clamped,
-                    "worldToCamera": w2c,
-                    "width": int(tgt["width"]),
-                    "height": int(tgt["height"]),
-                    "fx": float(tgt["fx"]),
-                    "fy": float(tgt["fy"]),
-                    "cx": float(tgt["cx"]),
-                    "cy": float(tgt["cy"]),
-                    "nearestRefIndex": ref_idx,
-                }
-            )
-        round_lists.append(round_cams)
-    return round_lists
-
-
 def build_repair_candidate_cameras(
     source_cameras: Sequence[dict[str, Any]],
     *,
-    surface_constraints: Sequence[dict[str, Any]] = (),
     max_candidates: int = 24,
 ) -> list[dict[str, Any]]:
-    """Build perturbed/interpolated candidate views for repair_artifacts / water_reflective / sky_outpaint."""
+    """Build perturbed/interpolated candidate views for a repair of the whole splat."""
     if not source_cameras:
         return []
 
     candidates: list[dict[str, Any]] = []
     n = len(source_cameras)
-
-    for c_idx, constraint in enumerate(surface_constraints):
-        if len(candidates) >= max_candidates:
-            break
-        center = constraint["center"]
-        hx, hz = constraint["halfExtentsXZ"]
-        radius = max(1.0, math.sqrt(hx * hx + hz * hz))
-        r_obb = quat_xyzw_to_matrix(constraint["rotationXYZW"])
-        normal = [r_obb[0][1], r_obb[1][1], r_obb[2][1]]
-        u_axis = [r_obb[0][0], r_obb[1][0], r_obb[2][0]]
-
-        best_ref = min(
-            range(n),
-            key=lambda i: _vec_dist(camera_center_from_w2c(source_cameras[i]["worldToCamera"]), center),
-        )
-        ref_cam = source_cameras[best_ref]
-        ref_center = camera_center_from_w2c(ref_cam["worldToCamera"])
-        to_ref = [ref_center[i] - center[i] for i in range(3)]
-        side = 1.0 if _dot(to_ref, normal) >= 0.0 else -1.0
-        n_dir = [side * c for c in normal]
-
-        for k, (elev, horiz) in enumerate(((0.45, 1.15), (0.95, 0.65), (0.35, -1.15))):
-            if len(candidates) >= max_candidates:
-                break
-            eye = [
-                center[i] + n_dir[i] * (radius * elev) + u_axis[i] * (radius * horiz)
-                for i in range(3)
-            ]
-            w2c = _look_at_opencv_w2c(eye, center, world_up=n_dir)
-            nearest = find_nearest_camera_index(w2c, source_cameras)
-            candidates.append(
-                {
-                    "id": f"surface_{c_idx}_{k}",
-                    "roundIndex": 0,
-                    "fraction": 1.0,
-                    "worldToCamera": w2c,
-                    "width": int(ref_cam["width"]),
-                    "height": int(ref_cam["height"]),
-                    "fx": float(ref_cam["fx"]),
-                    "fy": float(ref_cam["fy"]),
-                    "cx": float(ref_cam["cx"]),
-                    "cy": float(ref_cam["cy"]),
-                    "nearestRefIndex": nearest,
-                }
-            )
 
     remaining = max(0, max_candidates - len(candidates))
     if remaining > 0 and n >= 2:
@@ -477,89 +340,6 @@ def cameras_seeing_region(
     return [cameras[-i] for n, i in ranked[:limit] if n > 0]
 
 
-def point_in_surface_obb(
-    point: Sequence[float],
-    constraint: dict[str, Any],
-    meters_per_source_unit: float,
-) -> tuple[bool, float]:
-    """Return (inside_obb_band, signed_local_y_distance_in_source_units) for a 3D point."""
-    if meters_per_source_unit <= 0.0 or not math.isfinite(meters_per_source_unit):
-        raise ValueError("metersPerSourceUnit must be a finite positive float")
-    center = constraint["center"]
-    r_obb = quat_xyzw_to_matrix(constraint["rotationXYZW"])
-    rt = _mat3_transpose(r_obb)
-    rel = [point[i] - center[i] for i in range(3)]
-    local = _mat3_vec(rt, rel)
-    hx, hz = float(constraint["halfExtentsXZ"][0]), float(constraint["halfExtentsXZ"][1])
-    half_thick = float(constraint["thicknessMeters"]) / float(meters_per_source_unit)
-    inside = (
-        abs(local[0]) <= hx
-        and abs(local[2]) <= hz
-        and abs(local[1]) <= half_thick
-    )
-    return inside, local[1]
-
-
-def mask_points_in_surface_obb(
-    points: Sequence[Sequence[float]],
-    constraint: dict[str, Any],
-    meters_per_source_unit: float,
-) -> tuple[list[bool], list[float]]:
-    """Evaluate finite-footprint OBB membership and signed plane distance for a sequence of points."""
-    mask: list[bool] = []
-    signed_y: list[float] = []
-    for pt in points:
-        inside, dist_y = point_in_surface_obb(pt, constraint, meters_per_source_unit)
-        mask.append(inside)
-        signed_y.append(dist_y)
-    return mask, signed_y
-
-
-def compute_surface_obb_plane_loss(
-    means: Any,
-    opacities: Any,
-    surface_constraints: Sequence[dict[str, Any]],
-    meters_per_source_unit: float | None,
-) -> Any:
-    """Compute finite-footprint OBB planar regularization loss inside ±thicknessMeters band."""
-    import torch
-
-    if not surface_constraints or not meters_per_source_unit:
-        return means.new_zeros(())
-
-    total_loss = means.new_zeros(())
-    matched_constraints = 0
-    alpha = torch.sigmoid(opacities).detach()
-
-    for constraint in surface_constraints:
-        center = torch.tensor(constraint["center"], dtype=means.dtype, device=means.device)
-        r_obb = torch.tensor(
-            quat_xyzw_to_matrix(constraint["rotationXYZW"]),
-            dtype=means.dtype,
-            device=means.device,
-        )
-        hx = float(constraint["halfExtentsXZ"][0])
-        hz = float(constraint["halfExtentsXZ"][1])
-        half_thick = float(constraint["thicknessMeters"]) / float(meters_per_source_unit)
-
-        local = (means - center[None, :]) @ r_obb
-        in_obb = (
-            (local[:, 0].abs() <= hx)
-            & (local[:, 2].abs() <= hz)
-            & (local[:, 1].abs() <= half_thick)
-            & (alpha >= 0.05)
-        )
-        if torch.any(in_obb):
-            dist_y = local[in_obb, 1]
-            weights = alpha[in_obb]
-            total_loss = total_loss + ((dist_y * dist_y) * weights).mean()
-            matched_constraints += 1
-
-    if matched_constraints == 0:
-        return means.new_zeros(())
-    return total_loss / float(matched_constraints)
-
-
 def compute_alpha_void_fraction(
     alpha_values: Sequence[float], *, alpha_threshold: float = 0.5
 ) -> float:
@@ -581,43 +361,3 @@ def split_holdout_indices(num_frames: int, holdout_stride: int = 8) -> tuple[lis
     if not train:
         return list(range(num_frames)), []
     return train, holdout
-
-
-def should_use_real_view(
-    global_step_index: int,
-    anchor_real_view_weight: float,
-    *,
-    has_enhanced_views: bool = True,
-) -> bool:
-    """Continuous deterministic Bresenham schedule across rounds."""
-    if not has_enhanced_views:
-        return True
-    w = min(1.0, max(0.0, float(anchor_real_view_weight)))
-    if w <= 0.0:
-        return False
-    if w >= 1.0:
-        return True
-    k = max(0, int(global_step_index))
-    return math.floor((k + 1) * w + 1e-12) > math.floor(k * w + 1e-12)
-
-
-def select_distill_view_step(
-    global_step_index: int,
-    real_step_idx: int,
-    enhanced_step_idx: int,
-    *,
-    num_real_views: int,
-    num_enhanced_views: int,
-    anchor_real_view_weight: float,
-) -> tuple[bool, int, int, int]:
-    """Select (use_real, view_index, next_real_step_idx, next_enhanced_step_idx) with independent counters."""
-    use_real = should_use_real_view(
-        global_step_index,
-        anchor_real_view_weight,
-        has_enhanced_views=(num_enhanced_views > 0),
-    )
-    if use_real:
-        view_idx = real_step_idx % max(1, int(num_real_views))
-        return True, view_idx, real_step_idx + 1, enhanced_step_idx
-    view_idx = enhanced_step_idx % max(1, int(num_enhanced_views))
-    return False, view_idx, real_step_idx, enhanced_step_idx + 1

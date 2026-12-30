@@ -62,7 +62,7 @@ def run_with_oom_resolution_backoff(
     clear_cache: Callable[[], None] = clear_cuda_cache,
 ) -> tuple[Any, int]:
     """Run a GPU step, halving working resolution down to `min_resolution` on OOM,
-    then optionally attempting a smaller-active-region / chunked-camera fallback before failing cleanly.
+    then optionally attempting a chunked-camera fallback before failing cleanly.
 
     CRITICAL: Exits the `try/except` block completely (clearing the exception & traceback) BEFORE
     calling `clear_cache()` and BEFORE retrying or calling `fallback_fn`.
@@ -115,7 +115,7 @@ def run_with_oom_resolution_backoff(
                 clear_cache()
                 raise RuntimeError(
                     f"CUDA out of memory even at minimum resolution {res}px and "
-                    "smaller-active-region/chunked-camera fallback; "
+                    "chunked-camera fallback; "
                     f"aborting cleanly without truncating parent splats ({fb_oom_msg})"
                 )
 

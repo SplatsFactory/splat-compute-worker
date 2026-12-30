@@ -1497,7 +1497,6 @@ def test_cancel_reaches_every_refine_phase(tmp_path: Path, monkeypatch, stopped_
     )
     images = {i: row(name=f"{i}.jpg", camera_id=1, cam_from_world=pose) for i in range(9)}
     params = {"means": types.SimpleNamespace(shape=(5, 3))}
-    summary = {"steps": 1, "realSteps": 1, "enhancedSteps": 0}
     for name, fake in {
         "load_ply_to_gsplat_params": lambda *a, **kw: (params, 0),
         "locate_sparse_model": lambda path: path,
@@ -1510,8 +1509,8 @@ def test_cancel_reaches_every_refine_phase(tmp_path: Path, monkeypatch, stopped_
         "cuda_eval_holdout": lambda *a, **kw: 20.0,
         "cuda_phase_a_render": _phase("render", ([], [])),
         "cuda_phase_b_enhance": _phase("enhance", []),
-        "cuda_phase_c_distill": _phase("distill", (params, summary)),
-        "build_fill_angles_trajectories": lambda *a, **kw: [[], [], []],
+        "cuda_train_repair_layer": _phase("distill", ({}, None, {"steps": 1})),
+        "merge_layer": lambda base, layer, visibility: base,
         "save_gsplat_params_to_ply": lambda *a: pytest.fail("kept going"),
     }.items():
         monkeypatch.setattr(kernels_cli, name, fake)
@@ -1522,7 +1521,7 @@ def test_cancel_reaches_every_refine_phase(tmp_path: Path, monkeypatch, stopped_
         tmp_path,
         {
             "stage": "refine",
-            "refineConfig": {"mode": "fill_angles", "model": "difix_ref"},
+            "refineConfig": {"mode": "repair_artifacts", "model": "difix_ref"},
             "files": [{"role": "splat", "relativePath": "in.ply"}],
         },
     )

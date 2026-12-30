@@ -62,14 +62,12 @@ from .reconstruct import (
 )
 from .refine import (
     build_brush_cameras,
-    build_fill_angles_trajectories,
     build_repair_candidate_cameras,
     cameras_seeing_region,
     clear_cuda_cache,
     cuda_eval_holdout,
     cuda_phase_a_render,
     cuda_phase_b_enhance,
-    cuda_phase_c_distill,
     cuda_train_repair_layer,
     execute_sequential_refine_rounds,
     get_cuda_vram_stats,
@@ -700,10 +698,6 @@ def run_refine_job(
     model_id = str(cfg["model"])
     strength = str(cfg.get("strength", "balanced"))
     total_steps = int(cfg.get("distillSteps", 1500))
-    anchor_weight = float(cfg.get("anchorRealViewWeight", 0.7))
-    preview_interval = max(1, int(cfg.get("previewIntervalSteps", 250)))
-    surface_constraints = list(cfg.get("surfaceConstraints") or [])
-    meters_per_unit = cfg.get("metersPerSourceUnit")
     target_cameras = list(cfg.get("targetCameras") or [])
     repair_region = list(cfg.get("repairRegion") or [])
 
@@ -804,20 +798,12 @@ def run_refine_job(
     train_frames = [frames[i] for i in train_indices]
     holdout_frames = [frames[i] for i in holdout_indices]
 
-    if mode == "fill_angles":
-        rounds_cands = build_fill_angles_trajectories(
-            train_frames, target_cameras, rounds=(1.0 / 3.0, 2.0 / 3.0, 1.0)
-        )
-    elif repair_region:
+    if repair_region:
         # Only the brushed area is taught, so only the photos that show it are needed beside it.
         train_frames = cameras_seeing_region(repair_region, train_frames) or train_frames
         rounds_cands = [build_brush_cameras(target_cameras, repair_region, train_frames, max_candidates=12)]
     else:
-        rounds_cands = [
-            build_repair_candidate_cameras(
-                train_frames, surface_constraints=surface_constraints, max_candidates=24
-            )
-        ]
+        rounds_cands = [build_repair_candidate_cameras(train_frames, max_candidates=24)]
 
     def _emit_vram_checkpoint(phase_label: str) -> dict[str, int]:
         peak_bytes = get_cuda_vram_stats()["peakAllocatedBytes"]
@@ -852,7 +838,7 @@ def run_refine_job(
                 "phase": "refining",
                 "detail": (
                     f"CUDA OOM in {phase_name} at {res}px; "
-                    "falling back to chunked-camera / smaller-active-region mode"
+                    "falling back to chunked-camera mode"
                 ),
             }
         )
@@ -900,11 +886,7 @@ def run_refine_job(
     _raise_if_stopped(cancel_ev)
 
     num_rounds = max(1, len(rounds_cands))
-    steps_per_round = max(1, total_steps // num_rounds)
-    plane_weight = {"conservative": 0.05, "balanced": 0.15, "aggressive": 0.30}.get(strength, 0.15)
     global_step = 0
-    real_step_cursor = 0
-    enhanced_step_cursor = 0
     void_fracs: list[float] = []
     t0 = time.monotonic()
 
@@ -931,38 +913,6 @@ def run_refine_job(
                     "loss": info["loss"],
                 },
                 "gpu": query_gpu_fn(),
-            }
-        )
-
-    def _on_preview_splat(prev_path: Path, step: int) -> None:
-        emit_fn(
-            {
-                "kind": "artifact",
-                "phase": "refining",
-                "detail": f"Refine preview splat at step {step}",
-                "remoteArtifact": {
-                    "kind": "preview-splat",
-                    "label": prev_path.name,
-                    "remotePath": str(prev_path),
-                    "step": step,
-                },
-            }
-        )
-
-    def _on_preview_render(render_path: Path, step: int, cam_label: str) -> None:
-        emit_fn(
-            {
-                "kind": "artifact",
-                "phase": "refining",
-                "detail": f"Refine preview render at step {step}",
-                "remoteArtifact": {
-                    "kind": "preview-render",
-                    "label": render_path.name,
-                    "remotePath": str(render_path),
-                    "contentType": "image/jpeg",
-                    "step": step,
-                    "cameraName": cam_label,
-                },
             }
         )
 
@@ -1030,7 +980,7 @@ def run_refine_job(
         _emit_vram_checkpoint(f"round_{ri}_enhance")
         return enhanced_items
 
-    def _phase_c_layer(ri: int, enhanced_items: list[dict[str, Any]]) -> dict[str, Any]:
+    def _phase_c(ri: int, enhanced_items: list[dict[str, Any]]) -> dict[str, Any]:
         """Repairs go in as new splats behind the captured ones, which keep their place, shape and color."""
         nonlocal cpu_params, working_res, global_step
 
@@ -1069,84 +1019,11 @@ def run_refine_job(
         _emit_vram_checkpoint(f"round_{ri}_distill")
         return summary
 
-    def _phase_c(ri: int, enhanced_items: list[dict[str, Any]]) -> dict[str, Any]:
-        nonlocal cpu_params, working_res, global_step, real_step_cursor, enhanced_step_cursor
-        round_steps = (total_steps - global_step) if ri == num_rounds - 1 else steps_per_round
-        reset_cuda_peak_memory_stats()
-        (updated_cpu, summary), working_res = run_with_oom_resolution_backoff(
-            lambda res: cuda_phase_c_distill(
-                cpu_params=cpu_params,
-                sh_degree=sh_deg,
-                initial_splat_count=initial_count,
-                train_frames=train_frames,
-                enhanced_records=enhanced_items,
-                round_idx=ri,
-                num_rounds=num_rounds,
-                round_steps=round_steps,
-                global_step_start=global_step,
-                total_distill_steps=total_steps,
-                anchor_weight=anchor_weight,
-                preview_interval=preview_interval,
-                surface_constraints=surface_constraints,
-                meters_per_unit=meters_per_unit,
-                strength_plane_weight=plane_weight,
-                model_id=model_id,
-                max_res=res,
-                t0=t0,
-                cancel_ev=cancel_ev,
-                active_region_fallback=False,
-                real_step_start=real_step_cursor,
-                enhanced_step_start=enhanced_step_cursor,
-                preview_dir=output_dir,
-                on_progress=_on_distill_progress,
-                on_preview_splat=_on_preview_splat,
-                on_preview_render=_on_preview_render,
-            ),
-            initial_resolution=working_res,
-            min_resolution=512,
-            on_backoff=lambda o, n: _warn_backoff("distill", o, n),
-            fallback_fn=lambda res: cuda_phase_c_distill(
-                cpu_params=cpu_params,
-                sh_degree=sh_deg,
-                initial_splat_count=initial_count,
-                train_frames=train_frames,
-                enhanced_records=enhanced_items,
-                round_idx=ri,
-                num_rounds=num_rounds,
-                round_steps=round_steps,
-                global_step_start=global_step,
-                total_distill_steps=total_steps,
-                anchor_weight=anchor_weight,
-                preview_interval=preview_interval,
-                surface_constraints=surface_constraints,
-                meters_per_unit=meters_per_unit,
-                strength_plane_weight=plane_weight,
-                model_id=model_id,
-                max_res=res,
-                t0=t0,
-                cancel_ev=cancel_ev,
-                active_region_fallback=True,
-                real_step_start=real_step_cursor,
-                enhanced_step_start=enhanced_step_cursor,
-                preview_dir=output_dir,
-                on_progress=_on_distill_progress,
-                on_preview_splat=_on_preview_splat,
-                on_preview_render=_on_preview_render,
-            ),
-            on_fallback=lambda r: _warn_fallback("distill", r),
-        )
-        cpu_params = updated_cpu
-        global_step += int(summary["steps"])
-        real_step_cursor += int(summary["realSteps"])
-        enhanced_step_cursor += int(summary["enhancedSteps"])
-        _emit_vram_checkpoint(f"round_{ri}_distill")
-        return summary
-
     execute_sequential_refine_rounds(
         rounds_candidates=rounds_cands,
         render_phase=_phase_a,
         enhance_phase=_phase_b,
-        distill_phase=_phase_c_layer if mode == "repair_artifacts" else _phase_c,
+        distill_phase=_phase_c,
         clear_cache=clear_cuda_cache,
         is_cancelled=cancel_ev.is_set if cancel_ev is not None else None,
     )

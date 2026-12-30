@@ -5,7 +5,7 @@
   },
   {
     "error": "invalidSubmission",
-    "message": "refineConfig.metersPerSourceUnit is required whenever surfaceConstraints are supplied"
+    "message": "refineConfig.repairRegion needs the targetCameras it was brushed from"
   },
   {
     "error": "jobConflict",

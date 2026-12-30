@@ -7,12 +7,9 @@ from typing import Any, Sequence
 
 SH_C0 = 0.28209479177387814
 
-VALID_REFINE_MODES = frozenset(
-    {"repair_artifacts", "water_reflective", "fill_angles", "sky_outpaint"}
-)
+VALID_REFINE_MODES = frozenset({"repair_artifacts"})
 VALID_REFINE_STRENGTHS = frozenset({"conservative", "balanced", "aggressive"})
 VALID_COORDINATE_SPACES = frozenset({"parent-ply-v1"})
-VALID_SURFACE_KINDS = frozenset({"water", "glass"})
 
 DEFAULT_MAX_SPLAT_FILE_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB
 DIFIX_REF_HF_REVISION = "d4830559772a5795c9d136302c5b197d6418d3fb"
@@ -21,21 +18,21 @@ DIFIX_REF_HF_REVISION = "d4830559772a5795c9d136302c5b197d6418d3fb"
 REFINE_MODEL_REGISTRY: dict[str, dict[str, Any]] = {
     "difix_ref": {
         "id": "difix_ref",
-        "modes": ["repair_artifacts", "water_reflective", "fill_angles", "sky_outpaint"],
+        "modes": ["repair_artifacts"],
         "license": "non-commercial",
         "requiresReferenceFrames": True,
         "requiresReconstruction": True,
     },
     "genfusion": {
         "id": "genfusion",
-        "modes": ["repair_artifacts", "water_reflective", "fill_angles"],
+        "modes": ["repair_artifacts"],
         "license": "commercial",
         "requiresReferenceFrames": True,
         "requiresReconstruction": True,
     },
     "mock": {
         "id": "mock",
-        "modes": ["repair_artifacts", "water_reflective", "fill_angles", "sky_outpaint"],
+        "modes": ["repair_artifacts"],
         "license": "commercial",
         "requiresReferenceFrames": False,
         "requiresReconstruction": False,
