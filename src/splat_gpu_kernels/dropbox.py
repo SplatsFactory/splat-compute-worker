@@ -439,10 +439,54 @@ def _create_claim(path: Path, owner: bytes) -> None:
     fd = _open_exclusive(path)
     try:
         os.write(fd, owner)
-    except OSError:
-        pass  # Creating the file is the claim; its text only says who won.
     finally:
         os.close(fd)
+
+
+def _replace_claim(path: Path, owner: bytes) -> None:
+    def _fill(handle: BinaryIO) -> None:
+        handle.write(owner)
+
+    _write_atomic(path, _fill)
+
+
+def _leave_vm_to_client(claim: Path, emit_fn: EmitFn) -> None:
+    """The VM stays up with the results, so tell a waiting client that it may download them."""
+    try:
+        _replace_claim(claim, b"client")
+    except OSError as exc:
+        _unlink_quietly(claim)  # An older client can still create it.
+        emit_dropbox_warning(emit_fn, f"Could not hand the VM to the client: {exc}", phase="completed")
+
+
+def release_vm_at_wall_limit(
+    dropbox: DriveDropbox | None,
+    output_dir: Path,
+    *,
+    emit_fn: EmitFn,
+    flush_fn: Callable[[], None] = _colab_flush,
+    unassign_fn: Callable[[], None] = _colab_unassign,
+) -> str:
+    """Release the VM whatever it still holds and whoever claimed it, so it cannot run on unattended.
+
+    Returns `self_unassigned` or `unassign_failed`.
+    """
+    steps = [("mark the VM as released", lambda: _replace_claim(output_dir / HANDOFF_CLAIM_NAME, b"worker"))]
+    if dropbox is not None:
+        steps.append(("finish the Google Drive upload", flush_fn))
+    steps.append(("release the VM", unassign_fn))
+    result, problems = "self_unassigned", []
+    for what, step in steps:
+        try:
+            step()
+        except Exception as exc:
+            problems.append(f"Could not {what} at the time limit: {exc}")
+            if step is unassign_fn:
+                result = "unassign_failed"
+    # Reported last: on a full disk even a warning can fail, and that must not stop the release.
+    for detail in problems:
+        emit_dropbox_warning(emit_fn, detail, phase="completed")
+    return result
 
 
 def wait_for_client_claim_or_unassign(
@@ -451,7 +495,6 @@ def wait_for_client_claim_or_unassign(
     *,
     marker_name: str,
     emit_fn: EmitFn,
-    skip_grace: bool = False,
     poll_seconds: float = 2.0,
     flush_fn: Callable[[], None] = _colab_flush,
     unassign_fn: Callable[[], None] = _colab_unassign,
@@ -460,14 +503,11 @@ def wait_for_client_claim_or_unassign(
 
     Whoever creates `<output_dir>/HANDOFF_CLAIM` exclusively owns the VM's fate. A client that can
     only upload, which overwrites, asks with `CLIENT_CLAIM` and this creates `HANDOFF_CLAIM` for it.
-    `skip_grace` checks for a client once and never waits, even when the grace period is 0. Call only
-    after `DONE` and the Drive marker (`DRIVE_DONE` or `failure.json`) exist. Returns `disabled`,
-    `client_claimed`, `self_unassigned`, or `unassign_failed`.
+    Call only after `DONE` and the Drive marker (`DRIVE_DONE` or `failure.json`) exist. Returns
+    `disabled`, `client_claimed`, `self_unassigned`, or `unassign_failed`.
     """
     grace = dropbox.self_unassign_grace_seconds
-    if skip_grace:
-        grace = 0
-    elif grace <= 0:
+    if grace <= 0:
         return "disabled"
     claim = output_dir / HANDOFF_CLAIM_NAME
     client_claim = output_dir / CLIENT_CLAIM_NAME
@@ -476,7 +516,7 @@ def wait_for_client_claim_or_unassign(
     while True:
         if os.path.lexists(claim) or legacy_ack.exists():
             return "client_claimed"
-        client_asked = client_claim.is_file()
+        client_asked = client_claim.is_file() and not client_claim.is_symlink()
         remaining = deadline - time.monotonic()
         if client_asked or remaining <= 0:
             break
@@ -489,6 +529,7 @@ def wait_for_client_claim_or_unassign(
     except OSError as exc:
         detail = f"Could not claim the VM, so it was left running: {exc}"
         emit_dropbox_warning(emit_fn, detail, phase="completed")
+        _leave_vm_to_client(claim, emit_fn)
         return "unassign_failed"
     if client_asked:
         return "client_claimed"
@@ -497,8 +538,7 @@ def wait_for_client_claim_or_unassign(
         _unlink_quietly(claim)
         return "client_claimed"
     if not flush_drive(dropbox.directory, marker_name, emit_fn=emit_fn, flush_fn=flush_fn):
-        # The VM stays up with the results, so let a client claim it and download them.
-        _unlink_quietly(claim)
+        _leave_vm_to_client(claim, emit_fn)
         return "unassign_failed"
     try:
         unassign_fn()

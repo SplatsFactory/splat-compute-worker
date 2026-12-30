@@ -7,7 +7,10 @@ import hashlib
 import json
 import math
 import os
+import signal
+import subprocess
 import sys
+import time
 import types
 from pathlib import Path
 from typing import Any
@@ -715,22 +718,41 @@ def test_uploaded_client_claim_is_confirmed_and_keeps_the_vm(
     assert handoff.claim.read_text() == "client"
 
 
-@pytest.mark.parametrize("grace", [0, 3600])
-@pytest.mark.parametrize("client_asked", [False, True])
-def test_skip_grace_decides_at_once(handoff: _Handoff, monkeypatch, grace: int, client_asked: bool):
-    handoff.box = dbx.DriveDropbox(handoff.box.directory, self_unassign_grace_seconds=grace)
-    monkeypatch.setattr(dbx.time, "sleep", lambda seconds: pytest.fail("waited"))
-    if client_asked:
-        (handoff.out / "CLIENT_CLAIM").write_text("client")
-    assert handoff.run(skip_grace=True) == ("client_claimed" if client_asked else "self_unassigned")
-    assert handoff.calls == ([] if client_asked else ["flush", "unassign"])
-    assert handoff.claim.read_text() == ("client" if client_asked else "worker")
+def test_a_symlink_is_not_a_client_claim(handoff: _Handoff):
+    (handoff.out / "CLIENT_CLAIM").symlink_to(handoff.box.directory / "DRIVE_DONE")
+    assert handoff.run() == "self_unassigned"
 
 
-def test_failed_flush_keeps_the_vm_and_gives_up_the_claim(handoff: _Handoff):
+def test_a_claim_that_cannot_be_written_leaves_the_vm_to_the_client(handoff: _Handoff, monkeypatch):
+    monkeypatch.setattr(dbx.os, "write", lambda *a: _raise(OSError(errno.ENOSPC, "Disk full")))
+    assert handoff.run() == "unassign_failed"
+    assert handoff.calls == []
+    assert handoff.claim.read_text() == "client"
+    assert "Disk full" in handoff.events[-1]["detail"]
+
+
+def test_time_limit_releases_the_vm_even_on_a_full_disk(handoff: _Handoff, monkeypatch):
+    monkeypatch.setattr(dbx, "_write_atomic", lambda *a: _raise(OSError(errno.ENOSPC, "Disk full")))
+
+    def _no_events(event: dict[str, Any]) -> None:
+        assert handoff.calls == ["unassign"]
+        raise OSError(errno.ENOSPC, "Disk full")
+
+    with pytest.raises(OSError):
+        dbx.release_vm_at_wall_limit(
+            handoff.box,
+            handoff.out,
+            emit_fn=_no_events,
+            flush_fn=lambda: _raise(ValueError("flush failed")),
+            unassign_fn=lambda: handoff.calls.append("unassign"),
+        )
+    assert handoff.calls == ["unassign"]
+
+
+def test_failed_flush_keeps_the_vm_and_gives_it_to_the_client(handoff: _Handoff):
     assert handoff.run(flush_fn=lambda: _raise(ValueError("flush failed"))) == "unassign_failed"
     assert handoff.calls == []
-    assert not handoff.claim.exists()
+    assert handoff.claim.read_text() == "client"
     assert "left running" in handoff.events[-1]["detail"]
 
 
@@ -751,7 +773,7 @@ def test_drive_lost_between_sync_and_unassign_keeps_the_vm(
         (handoff.box.directory / "DRIVE_DONE").unlink()
     assert handoff.run() == "unassign_failed"
     assert handoff.calls == []
-    assert not handoff.claim.exists()
+    assert handoff.claim.read_text() == "client"
 
 
 def test_zero_grace_disables_unassign(handoff: _Handoff):
@@ -808,10 +830,9 @@ def waited(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """Markers the CLI offered to release the VM for; DONE and the marker must already exist."""
     markers: list[str] = []
 
-    def _wait(box: dbx.DriveDropbox, output_dir: Path, *, marker_name: str, emit_fn: Any, skip_grace: bool) -> str:
+    def _wait(box: dbx.DriveDropbox, output_dir: Path, *, marker_name: str, emit_fn: Any) -> str:
         assert (output_dir / "DONE").is_file()
-        assert (output_dir / "EXIT_STATUS").is_file()
-        assert not skip_grace
+        assert not (output_dir / "EXIT_STATUS").exists()  # It promises that the handoff is over.
         assert (box.directory / marker_name).is_file()
         assert _read_events(output_dir)[-1]["kind"] in {"finished", "failed"}
         assert not (output_dir / "HANDOFF_CLAIM").exists()
@@ -865,6 +886,10 @@ def test_every_stage_delivers_to_drive_then_finishes_then_waits(
     (tmp_path / "job_out").mkdir()
     for stale in ("HANDOFF_CLAIM", "CLIENT_CLAIM", "CLIENT_ACK", "CANCEL", "EXIT_STATUS"):
         (tmp_path / "job_out" / stale).write_text("left by an earlier job")
+    for stale in ("CLIENT_CLAIM", "CANCEL"):
+        (tmp_path / "job_out" / stale).unlink()
+    (tmp_path / "job_out" / "CLIENT_CLAIM").symlink_to(tmp_path)
+    (tmp_path / "job_out" / "CANCEL" / "folder").mkdir(parents=True)
     code, events, _ = _run_cli(
         tmp_path,
         {
@@ -881,6 +906,8 @@ def test_every_stage_delivers_to_drive_then_finishes_then_waits(
     assert code == 0
     assert waited == ["DRIVE_DONE"]
     assert not {"CLIENT_CLAIM", "CANCEL"} & {p.name for p in (tmp_path / "job_out").iterdir()}
+    exit_status = json.loads((tmp_path / "job_out" / "EXIT_STATUS").read_text())
+    assert (exit_status["outcome"], exit_status["handoff"]) == ("succeeded", "client_claimed")
     assert sorted(p.name for p in folder.iterdir()) == sorted(["DRIVE_DONE", filename, "manifest.json"])
     manifest = json.loads((folder / "manifest.json").read_text())
     done = json.loads((folder / "DRIVE_DONE").read_text())
@@ -1053,6 +1080,7 @@ def _run_bootstrap(tmp_path: Path, submission: dict[str, Any], *args: str) -> tu
     """Run the Colab entry point. Returns its exit code and what it left in `EXIT_STATUS`."""
     job_dir, out_dir = tmp_path / "job_inputs", tmp_path / "job_out"
     job_dir.mkdir(exist_ok=True)
+    out_dir.mkdir(exist_ok=True)
     (job_dir / "submission.json").write_text(json.dumps(submission))
     code = 0
     try:
@@ -1085,6 +1113,9 @@ def test_artifact_events_carry_a_checksum_and_never_leave_the_output_folder(
         for name in ("final.ply", "link.ply", "folder.ply", "missing.ply", "../secret.ply"):
             report = {"kind": "splat-ply", "label": name, "remotePath": f"{output_dir}/{name}"}
             emit_fn({"kind": "artifact", "phase": "exporting", "remoteArtifact": report})
+        for malformed in (None, 7, b"final.ply", "final\0.ply"):
+            report = {"kind": "splat-ply", "label": "malformed", "remotePath": malformed}
+            emit_fn({"kind": "artifact", "phase": "exporting", "remoteArtifact": report})
         return {}
 
     monkeypatch.setattr(kernels_cli, "run_train_job", _train)
@@ -1094,8 +1125,18 @@ def test_artifact_events_carry_a_checksum_and_never_leave_the_output_folder(
     assert artifact["label"] == "final.ply"
     assert artifact["sha256"] == hashlib.sha256(body).hexdigest()
     assert artifact["byteCount"] == len(body)
-    assert len([e for e in events if e["kind"] == "warning" and "Skipped" in e["detail"]]) == 4
+    assert len([e for e in events if e["kind"] == "warning" and "Skipped" in e["detail"]]) == 8
     assert sorted(p.name for p in (drive / "j").iterdir()) == ["DRIVE_DONE", "final.ply", "manifest.json"]
+
+
+def test_an_artifact_swapped_for_a_symlink_after_the_check_is_not_read(tmp_path: Path, monkeypatch):
+    secret, link = tmp_path / "secret", tmp_path / "out" / "final.ply"
+    link.parent.mkdir()
+    secret.write_bytes(b"secret")
+    link.symlink_to(secret)
+    monkeypatch.setattr(kernels_cli.os.path, "realpath", lambda path: str(path))
+    with pytest.raises(OSError):
+        kernels_cli._with_checksum({"remotePath": str(link)}, tmp_path / "out")
 
 
 @pytest.mark.parametrize("reason", ["cancel", "wall limit"])
@@ -1144,10 +1185,85 @@ def test_stopped_training_saves_its_checkpoint_and_reports_why(
         assert last["detail"] == "Stopped at the 12-hour Google Colab safety limit."
         assert colab_calls == ["flush", "unassign"]
         assert (out_dir / "HANDOFF_CLAIM").read_text() == "worker"
+        assert status["handoff"] == "self_unassigned"
+
+
+@pytest.mark.parametrize("stage", ["reconstruct", "train", "refine"])
+@pytest.mark.parametrize("drive_state", ["none", "ok", "gone"])
+def test_time_limit_always_releases_the_vm(
+    tmp_path: Path, drive: Path, monkeypatch, colab_calls: list[str], stage: str, drive_state: str
+):
+    def _stage(sub: dict[str, Any], *, output_dir: Path, cancel_ev: Any, **kwargs: Any) -> None:
+        (output_dir / "unsaved.ply").write_bytes(b"only copy")
+        (output_dir / "CLIENT_CLAIM").write_text("client")
+        assert cancel_ev.wait(10)
+        raise kernels_cli.JobStopped
+
+    monkeypatch.setattr(kernels_cli, f"run_{stage}_job", _stage)
+    if drive_state == "gone":
+        _unmount(tmp_path)
+    dropbox = {"directory": str(drive / "job"), "selfUnassignGraceSeconds": 3600}
+    submission = {"stage": stage, **({} if drive_state == "none" else {"driveDropbox": dropbox})}
+    code, status = _run_bootstrap(tmp_path, submission, "--max-wall-seconds", "0.1")
+    assert colab_calls == (["unassign"] if drive_state == "none" else ["flush", "unassign"])
+    assert (code, status["outcome"], status["handoff"]) == (1, "failed", "self_unassigned")
+    assert (tmp_path / "job_out" / "HANDOFF_CLAIM").read_text() == "worker"
+    assert (drive / "job" / "failure.json").exists() == (drive_state == "ok")
+
+
+def test_time_limit_releases_the_vm_when_the_stage_hangs(tmp_path: Path, monkeypatch, colab_calls: list[str]):
+    monkeypatch.setattr(kernels_cli, "WALL_LIMIT_BACKSTOP_SECONDS", 0.05)
+
+    def _hung(*args: Any, **kwargs: Any) -> None:
+        deadline = time.monotonic() + 10
+        while not colab_calls:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+
+    monkeypatch.setattr(kernels_cli, "run_train_job", _hung)
+    _run_bootstrap(tmp_path, {"stage": "train"}, "--max-wall-seconds", "0.1")
+    assert colab_calls[0] == "unassign"
+
+
+@pytest.mark.parametrize("reason", ["cancel", "wall limit"])
+@pytest.mark.parametrize("during", ["export", "drive sync"])
+def test_a_late_stop_is_never_reported_as_success(
+    tmp_path: Path, drive: Path, monkeypatch, colab_calls: list[str], reason: str, during: str
+):
+    def _then_stop(original: Any) -> Any:
+        def _run(*args: Any, **kwargs: Any) -> Any:
+            result = original(*args, **kwargs)
+            # Too late for the watcher's next poll, so only the last check can see it.
+            if reason == "cancel":
+                (tmp_path / "job_out" / "CANCEL").touch()
+            else:
+                time.sleep(0.15)
+            return result
+
+        return _run
+
+    stage = _fake_stage("final.ply")
+    monkeypatch.setattr(kernels_cli, "run_train_job", _then_stop(stage) if during == "export" else stage)
+    if during == "drive sync":
+        monkeypatch.setattr(
+            kernels_cli, "sync_final_artifacts", _then_stop(kernels_cli.sync_final_artifacts)
+        )
+    code, status = _run_bootstrap(
+        tmp_path,
+        {"stage": "train", "driveDropbox": {"directory": str(drive / "job")}},
+        *(() if reason == "cancel" else ("--max-wall-seconds", "0.1")),
+    )
+    last = _read_events(tmp_path / "job_out")[-1]["kind"]
+    expected = (130, "cancelled") if reason == "cancel" else (1, "failed")
+    assert (code, status["outcome"], last) == (*expected, expected[1])
+    # The finished result is still saved, but not as a success.
+    names = {p.name for p in (drive / "job").iterdir()}
+    assert {"final.ply", "failure.json"} <= names and "DRIVE_DONE" not in names
+    assert colab_calls == ([] if reason == "cancel" else ["flush", "unassign"])
 
 
 FAKE_PYCOLMAP = """
-import enum, os, pathlib, time
+import enum, os, pathlib, signal, time
 class CameraMode(enum.Enum):
     AUTO = SINGLE = PER_FOLDER = 1
 class Device(enum.Enum):
@@ -1163,13 +1279,21 @@ class Model:
     def write_text(self, folder): pass
 def extract_features(database_path, *args, **kwargs):
     mode = os.environ["FAKE_COLMAP"]
-    if mode == "hang":
-        out = pathlib.Path(database_path).parent
-        (out / "pid").write_text(str(os.getpid()))
-        (out / "CANCEL").touch()
-        time.sleep(600)
+    out = pathlib.Path(database_path).parent
+    if mode in ("cancel", "wait", "crash"):
+        # A helper that keeps stdout and the event pipe open and ignores a polite stop.
+        helper = os.fork()
+        if helper == 0:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            time.sleep(600)
+        (out / "pids.tmp").write_text(f"{os.getpid()} {helper}")
+        (out / "pids.tmp").rename(out / "pids")
     if mode == "crash":
         os._exit(3)
+    if mode == "cancel":
+        (out / "CANCEL").touch()
+    if mode in ("cancel", "wait"):
+        time.sleep(600)
     if mode == "error":
         raise RuntimeError("no features password=hunter2")
 def match_sequential(*args, **kwargs): pass
@@ -1177,18 +1301,39 @@ def incremental_mapping(*args, **kwargs): return {0: Model()}
 """
 
 
-@pytest.mark.parametrize("mode", ["ok", "hang", "crash", "error"])
-def test_reconstruct_runs_in_a_process_that_can_be_stopped(tmp_path: Path, monkeypatch, capsys, mode: str):
+RECONSTRUCT = {
+    "stage": "reconstruct",
+    "reconstructionConfig": {"solver": "colmap", "matcher": "sequential"},
+}
+
+
+@pytest.fixture
+def fake_colmap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     modules = tmp_path / "modules"
     modules.mkdir()
     (modules / "pycolmap.py").write_text(FAKE_PYCOLMAP)
     (modules / "numpy.py").write_text("")
     monkeypatch.syspath_prepend(str(modules))
-    monkeypatch.setenv("FAKE_COLMAP", mode)
     (tmp_path / "job_inputs" / "capture").mkdir(parents=True)
     (tmp_path / "job_inputs" / "capture" / "a.jpg").write_bytes(b"img")
-    config = {"solver": "colmap", "matcher": "sequential"}
-    code, status = _run_bootstrap(tmp_path, {"stage": "reconstruct", "reconstructionConfig": config})
+    return modules
+
+
+def _assert_gone(pids_file: Path) -> None:
+    deadline = time.monotonic() + 5
+    for pid in map(int, pids_file.read_text().split()):
+        with pytest.raises(ProcessLookupError):
+            while time.monotonic() < deadline:
+                os.kill(pid, 0)
+                time.sleep(0.02)
+
+
+@pytest.mark.parametrize("mode", ["ok", "cancel", "crash", "error"])
+def test_reconstruct_runs_in_a_process_that_can_be_stopped(
+    tmp_path: Path, monkeypatch, capsys, fake_colmap: Path, mode: str
+):
+    monkeypatch.setenv("FAKE_COLMAP", mode)
+    code, status = _run_bootstrap(tmp_path, RECONSTRUCT)
     out_dir = tmp_path / "job_out"
     events = _read_events(out_dir)
     if mode == "ok":
@@ -1196,10 +1341,11 @@ def test_reconstruct_runs_in_a_process_that_can_be_stopped(tmp_path: Path, monke
         [bundle] = [e["remoteArtifact"] for e in events if e["kind"] == "artifact"]
         data = (out_dir / "reconstruction-bundle.tar").read_bytes()
         assert bundle["sha256"] == hashlib.sha256(data).hexdigest()
-    elif mode == "hang":
+    elif mode == "cancel":
         assert (code, status["outcome"], events[-1]["kind"]) == (130, "cancelled", "cancelled")
-        with pytest.raises(ProcessLookupError):
-            os.kill(int((out_dir / "pid").read_text()), 0)
+        took = (out_dir / "EXIT_STATUS").stat().st_mtime - (out_dir / "CANCEL").stat().st_mtime
+        assert took < 3
+        _assert_gone(out_dir / "pids")
     else:
         assert (code, status["outcome"], events[-1]["kind"]) == (1, "failed", "failed")
         expected = "exit code 3" if mode == "crash" else "no features password=[REDACTED]"
@@ -1207,6 +1353,31 @@ def test_reconstruct_runs_in_a_process_that_can_be_stopped(tmp_path: Path, monke
         stderr = capsys.readouterr().err
         assert "hunter2" not in stderr
         assert mode == "crash" or "in extract_features" in stderr
+        if mode == "crash":
+            _assert_gone(out_dir / "pids")
+
+
+def test_colmap_ends_when_the_worker_is_killed(tmp_path: Path, fake_colmap: Path):
+    """`splat-worker` kills the worker's process group, which COLMAP is no longer part of."""
+    (tmp_path / "job_inputs" / "submission.json").write_text(json.dumps(RECONSTRUCT))
+    pids = tmp_path / "job_out" / "pids"
+    source = str(Path(kernels_cli.__file__).parents[1])
+    worker = subprocess.Popen(
+        [sys.executable, "-m", "splat_gpu_kernels.cli", "run"]
+        + ["--job-dir", str(tmp_path / "job_inputs"), "--output-dir", str(tmp_path / "job_out")],
+        env={**os.environ, "FAKE_COLMAP": "wait", "PYTHONPATH": f"{fake_colmap}{os.pathsep}{source}"},
+        stdout=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        deadline = time.monotonic() + 20
+        while not pids.exists():
+            assert worker.poll() is None and time.monotonic() < deadline
+            time.sleep(0.02)
+    finally:
+        os.killpg(worker.pid, signal.SIGKILL)
+    worker.communicate(timeout=5)  # Returns only once nothing holds stdout open.
+    _assert_gone(pids)
 
 
 @pytest.mark.parametrize("stopped_in", ["render", "enhance", "distill"])
@@ -1282,5 +1453,5 @@ def test_an_interrupted_worker_still_leaves_an_exit_status(tmp_path: Path, monke
     with pytest.raises(KeyboardInterrupt):
         colab_bootstrap.main(["--job-dir", str(tmp_path), "--output-dir", str(out_dir), "--no-install"])
     status = json.loads((out_dir / "EXIT_STATUS").read_text())
-    assert (status["exitCode"], status["outcome"]) == (1, "crashed")
+    assert (status["exitCode"], status["outcome"], status["handoff"]) == (1, "crashed", "disabled")
     assert (out_dir / "DONE").exists() == (where == "stage")

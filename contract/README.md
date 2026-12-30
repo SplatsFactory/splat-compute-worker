@@ -49,12 +49,19 @@ When the payload runs in the foreground of the Colab kernel, a client can only u
 | `events.jsonl` | payload | Every event so far. |
 | `CANCEL` | client | Stop the job. Its content is ignored. The job ends with a `cancelled` event and exit code 130. |
 | `CLIENT_CLAIM` | client | Asks to keep the VM; see [who releases the VM](#who-releases-the-vm-handoff_claim). |
-| `DONE` | payload | The terminal event is in `events.jsonl`. |
-| `EXIT_STATUS` | payload | Written after `DONE` and before the VM can be released: `{"exitCode", "outcome", "endedAt"}`, where `outcome` is `succeeded`, `failed`, `cancelled` or `crashed`. |
+| `DONE` | payload | The terminal event is in `events.jsonl` and Drive has what it will get. Now upload `CLIENT_CLAIM`. |
+| `HANDOFF_CLAIM` | payload | Who has the VM: `client` or `worker`. |
+| `EXIT_STATUS` | payload | Written last, so the kernel is about to be idle: `{"exitCode", "outcome", "handoff", "endedAt"}`. |
 
-The payload deletes any earlier `CANCEL`, `CLIENT_CLAIM`, `HANDOFF_CLAIM` and `EXIT_STATUS` when it starts, so upload only after the job's first event.
+`outcome` is `succeeded`, `failed`, `cancelled` or `crashed`. `handoff` is `client_claimed`, `self_unassigned`, `unassign_failed`, `interrupted`, or `disabled` when the payload did not try to release the VM. If `EXIT_STATUS` can be read and `handoff` is not `self_unassigned`, the VM is still up and its files can be downloaded, whatever `HANDOFF_CLAIM` says.
 
-The payload stops itself after 12 hours (`--max-wall-seconds`, 0 disables) with a `failed` event. Training and refining stop at the next step or view, so a camera undistortion already running finishes first.
+The payload deletes any earlier copy of these files except `events.jsonl` and `DONE` when it starts, so upload only after the job's first event.
+
+#### The 12-hour limit
+
+After 12 hours (`--max-wall-seconds`, 0 disables) the payload ends the job with a `failed` event, saves what it can to Drive, sets `HANDOFF_CLAIM` to `worker` and releases the VM. This applies to every stage, with or without Drive, even if a client claimed the VM or work is lost. If saving takes more than 15 minutes, the VM is released anyway.
+
+`CANCEL` and the limit stop training and refining at the next step or view. A package install or a camera undistortion already running finishes first.
 
 ### Google Drive drop-box (`driveDropbox`, Colab payload only)
 
@@ -70,13 +77,12 @@ The payload reads `driveDropbox` from `submission.json` (or `kernel-job-input.js
 
 If `selfUnassignGraceSeconds > 0`, the client and the payload race to create `HANDOFF_CLAIM` in the output directory with `O_CREAT | O_EXCL`. Exactly one can win:
 
-- **Client:** after the terminal event, create it with the text `client` before downloading. If it already exists, download nothing from the VM and recover from Drive. The file may be empty for a moment, so go by whether the create succeeded, not by its text.
+- **Client:** after the terminal event, create it with the text `client` before downloading. If it already exists, go by its text: `worker` means download nothing from the VM and recover from Drive. The file may be empty for a moment, so read it again until it isn't.
 - **Payload:** after the grace period, create it with the text `worker`, flush Drive and unassign the VM. If the client got there first, exit and leave the VM to the client.
-- **Client that can only upload:** an upload overwrites, so never upload `HANDOFF_CLAIM`. Upload `CLIENT_CLAIM`, then wait for `HANDOFF_CLAIM`: `client` means the VM is yours, `worker` means recover from Drive. The payload creates it either way.
-- After the 12-hour limit the payload skips the grace period, even one of 0: it looks for a client once, then releases the VM.
-- If the flush fails, the payload removes its claim and leaves the VM running, so a client can still claim it.
+- **Client that can only upload:** an upload overwrites, so never upload `HANDOFF_CLAIM`. Upload `CLIENT_CLAIM`, then wait for `HANDOFF_CLAIM` or `EXIT_STATUS`: `client` means the VM is yours, `worker` means recover from Drive.
+- If the claim or the flush fails, the payload sets `HANDOFF_CLAIM` to `client` and leaves the VM running.
 
-The VM is also left running when it may hold the only copy of something: the Drive sync failed, or a `reconstruct` or `refine` job failed. A failed `train` job does release the VM once `failure.json` and its newest checkpoint are on Drive.
+Before the 12-hour limit, the VM is also left running when it may hold the only copy of something: the Drive sync failed, or a `reconstruct` or `refine` job failed. A failed `train` job does release the VM once `failure.json` and its newest checkpoint are on Drive.
 
 ## Consumer Conformance Checks
 

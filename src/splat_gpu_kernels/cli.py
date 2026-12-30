@@ -12,7 +12,10 @@ import hashlib
 import json
 import multiprocessing
 import os
+import shutil
+import signal
 import sqlite3
+import stat
 import sys
 import tarfile
 import threading
@@ -34,6 +37,7 @@ from .dropbox import (
     atomic_write_json,
     emit_dropbox_warning,
     parse_dropbox,
+    release_vm_at_wall_limit,
     sync_failure_report,
     sync_final_artifacts,
     wait_for_client_claim_or_unassign,
@@ -81,6 +85,8 @@ from .wheels import ensure_packages
 
 CANCEL_NAME = "CANCEL"
 EXIT_STATUS_NAME = "EXIT_STATUS"
+# A stopped job gets this long to save its work before the VM is released regardless.
+WALL_LIMIT_BACKSTOP_SECONDS = 15 * 60
 WALL_LIMIT_DETAIL = "Stopped at the 12-hour Google Colab safety limit."
 
 
@@ -195,9 +201,30 @@ def start_matching_heartbeat(
     return stop_ev, thread
 
 
+def _signal_group(pid: int, signal_name: str) -> None:
+    """Signal the process group led by `pid`. Windows has none; there Rust's Job Object ends the tree."""
+    if hasattr(os, "killpg"):
+        try:
+            os.killpg(pid, getattr(signal, signal_name))
+        except (ProcessLookupError, PermissionError):
+            pass  # Already gone, or not a group leader yet.
+
+
+def _exit_with_parent() -> None:
+    parent = multiprocessing.parent_process()
+    assert parent is not None
+    parent.join()
+    _signal_group(os.getpid(), "SIGKILL")
+    os._exit(1)
+
+
 def _reconstruct_child(
     sender: Any, submission: dict[str, Any], inputs_dir: Path, output_dir: Path, install_missing: bool
 ) -> None:
+    if hasattr(os, "setsid"):
+        os.setsid()  # Lets the parent end this process together with anything it starts.
+    # In its own group, this process no longer gets the signals that end the parent's.
+    threading.Thread(target=_exit_with_parent, name="exit-with-parent", daemon=True).start()
     lock = threading.Lock()  # The matching heartbeat emits from its own thread.
 
     def _send(kind: str, payload: Any) -> None:
@@ -245,7 +272,10 @@ def _run_reconstruct_in_child(
         while True:
             _raise_if_stopped(cancel_ev)
             if not receiver.poll(0.2):
-                continue
+                # A process COLMAP started can hold the pipe open after COLMAP itself died.
+                if child.is_alive() or receiver.poll():
+                    continue
+                raise EOFError
             kind, payload = receiver.recv()
             if kind == "event":
                 emit_fn(payload)
@@ -255,14 +285,15 @@ def _run_reconstruct_in_child(
                 detail, child_traceback = payload
                 raise RuntimeError(detail) from RuntimeError(child_traceback)
     except (EOFError, BrokenPipeError):  # Windows reports a dead child as a broken pipe.
-        child.join()
+        child.join(timeout=2)
         raise RuntimeError(f"COLMAP stopped unexpectedly (exit code {child.exitcode})") from None
     finally:
+        _signal_group(child.pid, "SIGTERM")
         child.terminate()
-        child.join(timeout=5)
-        if child.is_alive():
-            child.kill()
-            child.join()
+        child.join(timeout=1)
+        _signal_group(child.pid, "SIGKILL")
+        child.kill()
+        child.join(timeout=2)
         receiver.close()
 
 
@@ -1251,51 +1282,86 @@ def _scalar_metrics(outcome: Any) -> dict[str, Any]:
 
 
 def _with_checksum(artifact: dict[str, Any], output_dir: Path) -> dict[str, Any]:
-    """Add `sha256` and `byteCount`. Raises OSError unless it is a regular file inside `output_dir`."""
-    path = Path(os.path.realpath(artifact["remotePath"]))
+    """Add `sha256` and `byteCount`. Raises unless it is a regular file inside `output_dir`."""
+    path = Path(os.path.realpath(artifact.get("remotePath")))
     if Path(os.path.realpath(output_dir)) not in path.parents or not path.is_file():
-        raise OSError("not a regular file inside the output folder")
-    if artifact.get("sha256") and artifact.get("byteCount") is not None:
-        return artifact
-    digest, byte_count = hashlib.sha256(), 0
-    with path.open("rb") as reader:
+        raise ValueError("not a regular file inside the output folder")
+    # The path is already resolved, so a symlink here was swapped in after the check.
+    flags = os.O_RDONLY
+    for name in ("O_NOFOLLOW", "O_NONBLOCK", "O_BINARY"):
+        flags |= getattr(os, name, 0)
+    with os.fdopen(os.open(path, flags), "rb") as reader:
+        if not stat.S_ISREG(os.fstat(reader.fileno()).st_mode):
+            raise ValueError("not a regular file")
+        if artifact.get("sha256") and artifact.get("byteCount") is not None:
+            return artifact
+        digest, byte_count = hashlib.sha256(), 0
         while chunk := reader.read(COPY_CHUNK_BYTES):
             digest.update(chunk)
             byte_count += len(chunk)
     return {**artifact, "sha256": digest.hexdigest(), "byteCount": byte_count}
 
 
-def write_exit_status(output_dir: Path, exit_code: int, outcome: str) -> None:
-    """Tell a client that can only download files how the worker ended."""
+def write_exit_status(output_dir: Path, exit_code: int, outcome: str, handoff: str = "disabled") -> None:
+    """Tell a client that can only download files that the worker is about to exit, and how it went."""
     output_dir.mkdir(parents=True, exist_ok=True)
     atomic_write_json(
         output_dir / EXIT_STATUS_NAME,
-        {"exitCode": exit_code, "outcome": outcome, "endedAt": utc_now_iso()},
+        {"exitCode": exit_code, "outcome": outcome, "handoff": handoff, "endedAt": utc_now_iso()},
     )
 
 
-def _start_stop_watcher(
-    output_dir: Path,
-    *,
-    cancel_ev: threading.Event,
-    wall_limit_ev: threading.Event,
-    max_wall_seconds: float,
-    poll_seconds: float,
-) -> threading.Event:
-    """Set `cancel_ev` once `CANCEL` appears or time runs out. Returns the event that ends the watch."""
-    done_ev = threading.Event()
-    started = time.monotonic()
+def _remove_stale(path: Path) -> None:
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    else:
+        path.unlink(missing_ok=True)
 
-    def _loop() -> None:
-        while not done_ev.wait(poll_seconds):
-            if 0 < max_wall_seconds <= time.monotonic() - started:
-                wall_limit_ev.set()
-            if wall_limit_ev.is_set() or (output_dir / CANCEL_NAME).exists():
-                cancel_ev.set()
-                return
 
-    threading.Thread(target=_loop, name="stop-watcher", daemon=True).start()
-    return done_ev
+class _StopWatcher:
+    """Sets `cancel_ev` when `CANCEL` appears, and `wall_limit_ev` as well when time runs out."""
+
+    def __init__(
+        self,
+        output_dir: Path,
+        *,
+        max_wall_seconds: float,
+        poll_seconds: float,
+        on_wall_limit: Callable[[], None],
+    ) -> None:
+        self.cancel_ev = threading.Event()
+        self.wall_limit_ev = threading.Event()
+        self._cancel_file = output_dir / CANCEL_NAME
+        self._max_wall_seconds = max_wall_seconds
+        self._poll_seconds = poll_seconds
+        self._on_wall_limit = on_wall_limit
+        self._started = time.monotonic()
+        self._stop_ev = threading.Event()
+        self._thread = threading.Thread(target=self._loop, name="stop-watcher", daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def _check(self) -> None:
+        elapsed = time.monotonic() - self._started
+        if 0 < self._max_wall_seconds <= elapsed and not self.wall_limit_ev.is_set():
+            self.wall_limit_ev.set()
+            self._on_wall_limit()
+        if self.wall_limit_ev.is_set() or self._cancel_file.exists():
+            self.cancel_ev.set()
+
+    def _loop(self) -> None:
+        while not self._stop_ev.wait(self._poll_seconds):
+            self._check()
+
+    def stop(self) -> None:
+        """End the watch after one last check. Later calls do nothing."""
+        if self._stop_ev.is_set():
+            return
+        self._stop_ev.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=2)
+        self._check()
 
 
 def run_job_dir(
@@ -1314,7 +1380,8 @@ def run_job_dir(
 ) -> int:
     """Execute one job directory (`submission.json` + inputs) and emit NDJSON events.
 
-    `<output_dir>/CANCEL` or `max_wall_seconds` (0 disables) stops it early.
+    `<output_dir>/CANCEL` or `max_wall_seconds` (0 disables) stops it early. The time limit also
+    releases the Colab VM, even if that loses work.
     """
     events_path = events_file if events_file is not None else (output_dir / "events.jsonl")
     writer = EventWriter(events_path=events_path)
@@ -1323,8 +1390,23 @@ def run_job_dir(
     )
 
     exit_code, status = 1, "crashed"
-    cancel_ev, wall_limit_ev = threading.Event(), threading.Event()
-    watch_done: threading.Event | None = None
+    handoff = "disabled"
+
+    def _arm_backstop() -> None:
+        # Covers a stage or a Drive copy that hangs and never gets to the release below.
+        timer = threading.Timer(
+            WALL_LIMIT_BACKSTOP_SECONDS,
+            lambda: release_vm_at_wall_limit(None, output_dir, emit_fn=writer.emit),
+        )
+        timer.daemon = True
+        timer.start()
+
+    watcher = _StopWatcher(
+        output_dir,
+        max_wall_seconds=max_wall_seconds,
+        poll_seconds=stop_poll_seconds,
+        on_wall_limit=_arm_backstop,
+    )
     stage: str | None = None
     job_id = ""
     dropbox: DriveDropbox | None = None
@@ -1344,8 +1426,8 @@ def run_job_dir(
         if isinstance(artifact, dict):
             try:
                 event = {**event, "remoteArtifact": _with_checksum(artifact, output_dir)}
-            except OSError as exc:
-                detail = f"Skipped the artifact {artifact['label']}: {exc}"
+            except (OSError, ValueError, TypeError) as exc:
+                detail = f"Skipped the artifact {artifact.get('label')}: {exc}"
                 return writer.emit({"kind": "warning", "phase": event["phase"], "detail": detail})
             path, kind = Path(artifact["remotePath"]), str(artifact["kind"])
             if event.get("phase") == "exporting":
@@ -1383,113 +1465,112 @@ def run_job_dir(
         return None if leftovers else FAILURE_NAME
 
     try:
-        # A file left by an earlier job in this folder must not decide this one.
-        for stale in (
-            HANDOFF_CLAIM_NAME,
-            CLIENT_CLAIM_NAME,
-            LEGACY_CLIENT_ACK_NAME,
-            CANCEL_NAME,
-            EXIT_STATUS_NAME,
-        ):
-            (output_dir / stale).unlink(missing_ok=True)
-        watch_done = _start_stop_watcher(
-            output_dir,
-            cancel_ev=cancel_ev,
-            wall_limit_ev=wall_limit_ev,
-            max_wall_seconds=max_wall_seconds,
-            poll_seconds=stop_poll_seconds,
-        )
-        sub_path = job_dir / "submission.json"
-        if not sub_path.is_file():
-            raise FileNotFoundError(f"Missing submission.json in job directory: {job_dir}")
-        submission = json.loads(sub_path.read_text(encoding="utf-8"))
-        stage = submission.get("stage")
-        dropbox = _load_dropbox(submission, job_dir, emit_fn=writer.emit)
-        if dropbox is not None:
-            checkpoints = CheckpointSync(dropbox, writer.emit)
-            job_id = str(submission.get("jobId") or dropbox.directory.name)
-        inputs_dir = resolve_inputs_root(job_dir)
+        try:
+            # A file left by an earlier job in this folder must not decide this one.
+            for stale in (
+                HANDOFF_CLAIM_NAME,
+                CLIENT_CLAIM_NAME,
+                LEGACY_CLIENT_ACK_NAME,
+                CANCEL_NAME,
+                EXIT_STATUS_NAME,
+            ):
+                _remove_stale(output_dir / stale)
+            watcher.start()
+            sub_path = job_dir / "submission.json"
+            if not sub_path.is_file():
+                raise FileNotFoundError(f"Missing submission.json in job directory: {job_dir}")
+            submission = json.loads(sub_path.read_text(encoding="utf-8"))
+            stage = submission.get("stage")
+            dropbox = _load_dropbox(submission, job_dir, emit_fn=writer.emit)
+            if dropbox is not None:
+                checkpoints = CheckpointSync(dropbox, writer.emit)
+                job_id = str(submission.get("jobId") or dropbox.directory.name)
+            inputs_dir = resolve_inputs_root(job_dir)
 
-        if stage == "reconstruct":
-            outcome = run_reconstruct_job(
-                submission,
-                inputs_dir=inputs_dir,
-                output_dir=output_dir,
-                emit_fn=_emit,
-                ensure_packages_fn=ensure_fn,
-                cancel_ev=cancel_ev,
-            )
-        elif stage == "train":
-            outcome = run_train_job(
-                submission,
-                inputs_dir=inputs_dir,
-                output_dir=output_dir,
-                emit_fn=_emit,
-                ensure_packages_fn=ensure_fn,
-                cancel_ev=cancel_ev,
-                final_ply_prefix=train_ply_prefix,
-                finished_detail_suffix=f"on {runtime_label} GPU",
-                checkpoints=checkpoints,
-            )
-        elif stage == "refine":
-            outcome = run_refine_job(
-                submission,
-                inputs_dir=inputs_dir,
-                output_dir=output_dir,
-                emit_fn=_emit,
-                ensure_packages_fn=ensure_fn,
-                cancel_ev=cancel_ev,
-                supported_models=supported_refine_models,
-                runtime_label=runtime_label,
-                final_ply_prefix=refine_ply_prefix,
-            )
-        else:
-            raise ValueError(f"Unsupported job stage: {stage!r}")
+            if stage == "reconstruct":
+                outcome = run_reconstruct_job(
+                    submission,
+                    inputs_dir=inputs_dir,
+                    output_dir=output_dir,
+                    emit_fn=_emit,
+                    ensure_packages_fn=ensure_fn,
+                    cancel_ev=watcher.cancel_ev,
+                )
+            elif stage == "train":
+                outcome = run_train_job(
+                    submission,
+                    inputs_dir=inputs_dir,
+                    output_dir=output_dir,
+                    emit_fn=_emit,
+                    ensure_packages_fn=ensure_fn,
+                    cancel_ev=watcher.cancel_ev,
+                    final_ply_prefix=train_ply_prefix,
+                    finished_detail_suffix=f"on {runtime_label} GPU",
+                    checkpoints=checkpoints,
+                )
+            elif stage == "refine":
+                outcome = run_refine_job(
+                    submission,
+                    inputs_dir=inputs_dir,
+                    output_dir=output_dir,
+                    emit_fn=_emit,
+                    ensure_packages_fn=ensure_fn,
+                    cancel_ev=watcher.cancel_ev,
+                    supported_models=supported_refine_models,
+                    runtime_label=runtime_label,
+                    final_ply_prefix=refine_ply_prefix,
+                )
+            else:
+                raise ValueError(f"Unsupported job stage: {stage!r}")
 
-        if dropbox is not None:
-            synced = sync_final_artifacts(
-                dropbox,
-                [(kind, path) for path, kind in final_artifacts.items()],
-                job_id=job_id,
-                stage=stage,
-                metrics=_scalar_metrics(outcome),
-                emit_fn=writer.emit,
+            _raise_if_stopped(watcher.cancel_ev)
+            if dropbox is not None:
+                synced = sync_final_artifacts(
+                    dropbox,
+                    [(kind, path) for path, kind in final_artifacts.items()],
+                    job_id=job_id,
+                    stage=stage,
+                    metrics=_scalar_metrics(outcome),
+                    emit_fn=writer.emit,
+                )
+                drive_marker = DRIVE_DONE_NAME if synced else None
+            watcher.stop()
+            _raise_if_stopped(watcher.cancel_ev)
+            exit_code, status = 0, "succeeded"
+        except Exception as exc:
+            status, safe_tb = "failed", ""
+            if not isinstance(exc, JobStopped):
+                safe_detail = redact_secrets(str(exc))
+                safe_tb = redact_secrets(traceback.format_exc())
+                sys.stderr.write(safe_tb)
+                sys.stderr.flush()
+            elif watcher.wall_limit_ev.is_set():
+                safe_detail = WALL_LIMIT_DETAIL
+            else:
+                exit_code, status, safe_detail = 130, "cancelled", "Cancelled by the client."
+            terminal_event = {"kind": status, "phase": status, "detail": safe_detail}
+            if dropbox is not None:
+                drive_marker = _deliver_failure(safe_detail, safe_tb)
+        finally:
+            watcher.stop()
+            if terminal_event is not None:
+                writer.emit(terminal_event)
+            if done_file is not None:
+                done_file.parent.mkdir(parents=True, exist_ok=True)
+                done_file.write_text("1", encoding="utf-8")
+        # Never release a VM that still holds the only copy of something.
+        if dropbox is not None and drive_marker is not None and not watcher.wall_limit_ev.is_set():
+            handoff = "interrupted"
+            handoff = wait_for_client_claim_or_unassign(
+                dropbox, output_dir, marker_name=drive_marker, emit_fn=writer.emit
             )
-            drive_marker = DRIVE_DONE_NAME if synced else None
-        exit_code, status = 0, "succeeded"
-    except Exception as exc:
-        status, safe_tb = "failed", ""
-        if not isinstance(exc, JobStopped):
-            safe_detail = redact_secrets(str(exc))
-            safe_tb = redact_secrets(traceback.format_exc())
-            sys.stderr.write(safe_tb)
-            sys.stderr.flush()
-        elif wall_limit_ev.is_set():
-            safe_detail = WALL_LIMIT_DETAIL
-        else:
-            exit_code, status, safe_detail = 130, "cancelled", "Cancelled by the client."
-        terminal_event = {"kind": status, "phase": status, "detail": safe_detail}
-        if dropbox is not None:
-            drive_marker = _deliver_failure(safe_detail, safe_tb)
     finally:
-        if watch_done is not None:
-            watch_done.set()
-        if terminal_event is not None:
-            writer.emit(terminal_event)
-        if done_file is not None:
-            done_file.parent.mkdir(parents=True, exist_ok=True)
-            done_file.write_text("1", encoding="utf-8")
-        # Before the handoff, which may take the VM and this file with it.
-        write_exit_status(output_dir, exit_code, status)
-    # Never release a VM that still holds the only copy of something.
-    if dropbox is not None and drive_marker is not None:
-        wait_for_client_claim_or_unassign(
-            dropbox,
-            output_dir,
-            marker_name=drive_marker,
-            emit_fn=writer.emit,
-            skip_grace=wall_limit_ev.is_set(),
-        )
+        try:
+            if watcher.wall_limit_ev.is_set():
+                handoff = release_vm_at_wall_limit(dropbox, output_dir, emit_fn=writer.emit)
+        finally:
+            # Last, so a client that sees it knows the kernel is about to be idle.
+            write_exit_status(output_dir, exit_code, status, handoff)
     return exit_code
 
 
