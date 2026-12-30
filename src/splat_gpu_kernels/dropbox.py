@@ -14,6 +14,8 @@ import math
 import os
 import re
 import secrets
+import stat
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -150,6 +152,21 @@ def _open_exclusive(path: Path) -> int:
     return os.open(path, flags | getattr(os, "O_NOFOLLOW", 0), 0o644)
 
 
+def open_regular_file(path: Path) -> BinaryIO:
+    """Open for reading; fail on a symlink or anything else that is not a regular file."""
+    flags = os.O_RDONLY
+    for name in ("O_NOFOLLOW", "O_NONBLOCK", "O_BINARY"):
+        flags |= getattr(os, name, 0)
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "Not a regular file", str(path))
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _write_atomic(destination: Path, fill: Callable[[BinaryIO], None]) -> None:
     tmp = destination.with_name(f".tmp-{secrets.token_hex(8)}-{destination.name}")
     fd = _open_exclusive(tmp)
@@ -182,7 +199,7 @@ def atomic_copy(source: Path, destination: Path) -> tuple[str, int]:
 
     def _fill(handle: BinaryIO) -> None:
         nonlocal byte_count
-        with source.open("rb") as reader:
+        with open_regular_file(source) as reader:
             while chunk := reader.read(COPY_CHUNK_BYTES):
                 handle.write(chunk)
                 digest.update(chunk)
@@ -407,6 +424,27 @@ def _colab_unassign() -> None:
     from google.colab import runtime  # type: ignore[import-not-found]
 
     runtime.unassign()
+
+
+class UnassignOnce:
+    """Unassigns the VM at most once, whichever thread asks. Later calls repeat the first outcome."""
+
+    def __init__(self, unassign_fn: Callable[[], None] = _colab_unassign) -> None:
+        self._unassign_fn = unassign_fn
+        self._lock = threading.Lock()
+        self._called = False
+        self._error: Exception | None = None
+
+    def __call__(self) -> None:
+        with self._lock:
+            if not self._called:
+                self._called = True
+                try:
+                    self._unassign_fn()
+                except Exception as exc:
+                    self._error = exc
+        if self._error is not None:
+            raise self._error
 
 
 def flush_drive(

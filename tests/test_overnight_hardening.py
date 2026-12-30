@@ -10,6 +10,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 import types
 from pathlib import Path
@@ -500,6 +501,22 @@ def _sync_final(box: dbx.DriveDropbox, final: Path, events: list[dict[str, Any]]
     )
 
 
+@pytest.mark.parametrize("source", ["symlink", "folder", "fifo"])
+def test_drive_delivery_refuses_a_source_that_is_not_a_regular_file(tmp_path: Path, drive: Path, source: str):
+    final = tmp_path / "final.ply"
+    if source == "symlink":
+        (tmp_path / "secret").write_bytes(b"secret")
+        final.symlink_to(tmp_path / "secret")
+    elif source == "folder":
+        final.mkdir()
+    else:
+        os.mkfifo(final)
+    events: list[dict[str, Any]] = []
+    assert not _sync_final(dbx.DriveDropbox(drive / "job"), final, events)
+    assert events[-1]["kind"] == "warning" and "final.ply" in events[-1]["detail"]
+    assert not list((drive / "job").iterdir())
+
+
 def test_atomic_copy_never_leaves_a_partial_file(tmp_path: Path, monkeypatch):
     source, target = tmp_path / "a.ply", tmp_path / "out" / "a.ply"
     target.parent.mkdir()
@@ -830,7 +847,7 @@ def waited(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """Markers the CLI offered to release the VM for; DONE and the marker must already exist."""
     markers: list[str] = []
 
-    def _wait(box: dbx.DriveDropbox, output_dir: Path, *, marker_name: str, emit_fn: Any) -> str:
+    def _wait(box: dbx.DriveDropbox, output_dir: Path, *, marker_name: str, emit_fn: Any, unassign_fn: Any) -> str:
         assert (output_dir / "DONE").is_file()
         assert not (output_dir / "EXIT_STATUS").exists()  # It promises that the handoff is over.
         assert (box.directory / marker_name).is_file()
@@ -1129,14 +1146,41 @@ def test_artifact_events_carry_a_checksum_and_never_leave_the_output_folder(
     assert sorted(p.name for p in (drive / "j").iterdir()) == ["DRIVE_DONE", "final.ply", "manifest.json"]
 
 
-def test_an_artifact_swapped_for_a_symlink_after_the_check_is_not_read(tmp_path: Path, monkeypatch):
-    secret, link = tmp_path / "secret", tmp_path / "out" / "final.ply"
-    link.parent.mkdir()
-    secret.write_bytes(b"secret")
-    link.symlink_to(secret)
-    monkeypatch.setattr(kernels_cli.os.path, "realpath", lambda path: str(path))
+def test_an_artifact_swapped_for_a_symlink_after_the_check_is_not_read(tmp_path: Path):
+    (tmp_path / "secret").write_bytes(b"secret")
+    (tmp_path / "final.ply").symlink_to(tmp_path / "secret")
     with pytest.raises(OSError):
-        kernels_cli._with_checksum({"remotePath": str(link)}, tmp_path / "out")
+        kernels_cli._with_checksum({}, tmp_path / "final.ply")
+
+
+@pytest.mark.parametrize("swapped", ["the file", "a link to it"])
+def test_a_symlink_swapped_in_after_the_event_cannot_redirect_drive(
+    tmp_path: Path, drive: Path, monkeypatch, colab_calls: list[str], swapped: str
+):
+    secret = tmp_path / "secret"
+    secret.write_bytes(b"secret")
+
+    def _train(sub: dict[str, Any], *, output_dir: Path, emit_fn: Any, **kwargs: Any) -> dict[str, Any]:
+        final, link = output_dir / "final.ply", output_dir / "latest.ply"
+        final.write_bytes(b"splat")
+        link.symlink_to(final)
+        reported = final if swapped == "the file" else link
+        report = {"kind": "splat-ply", "label": "final", "remotePath": str(reported)}
+        emit_fn({"kind": "artifact", "phase": "exporting", "remoteArtifact": report})
+        reported.unlink()
+        reported.symlink_to(secret)
+        return {}
+
+    monkeypatch.setattr(kernels_cli, "run_train_job", _train)
+    box = {"directory": str(drive / "job"), "selfUnassignGraceSeconds": 1}
+    if swapped == "the file":
+        _run_bootstrap(tmp_path, {"stage": "train", "driveDropbox": box})
+        assert not list((drive / "job").iterdir())
+        assert colab_calls == []  # Nothing was saved, so the VM stays up.
+    else:
+        _run_bootstrap(tmp_path, {"stage": "train", "driveDropbox": {**box, "selfUnassignGraceSeconds": 0}})
+        assert (drive / "job" / "final.ply").read_bytes() == b"splat"
+        assert (drive / "job" / "DRIVE_DONE").is_file()
 
 
 @pytest.mark.parametrize("reason", ["cancel", "wall limit"])
@@ -1221,8 +1265,50 @@ def test_time_limit_releases_the_vm_when_the_stage_hangs(tmp_path: Path, monkeyp
             time.sleep(0.01)
 
     monkeypatch.setattr(kernels_cli, "run_train_job", _hung)
-    _run_bootstrap(tmp_path, {"stage": "train"}, "--max-wall-seconds", "0.1")
-    assert colab_calls[0] == "unassign"
+    _, status = _run_bootstrap(tmp_path, {"stage": "train"}, "--max-wall-seconds", "0.1")
+    assert colab_calls == ["unassign"]  # Not again once the stage came back.
+    assert status["handoff"] == "self_unassigned"
+
+
+@pytest.mark.parametrize("unassign_fails", [False, True])
+def test_the_backstop_never_fires_after_the_job(
+    tmp_path: Path, monkeypatch, colab_calls: list[str], unassign_fails: bool
+):
+    monkeypatch.setattr(kernels_cli, "WALL_LIMIT_BACKSTOP_SECONDS", 0.5)
+    if unassign_fails:
+
+        def _refused() -> None:
+            colab_calls.append("unassign")
+            raise RuntimeError("Colab refused")
+
+        monkeypatch.setattr(sys.modules["google.colab"].runtime, "unassign", _refused)
+
+    def _train(*args: Any, cancel_ev: Any, **kwargs: Any) -> None:
+        assert cancel_ev.wait(10)
+
+    monkeypatch.setattr(kernels_cli, "run_train_job", _train)
+    _, status = _run_bootstrap(tmp_path, {"stage": "train"}, "--max-wall-seconds", "0.1")
+    assert status["handoff"] == ("unassign_failed" if unassign_fails else "self_unassigned")
+    (tmp_path / "job_out" / "HANDOFF_CLAIM").unlink()
+    time.sleep(0.6)
+    assert colab_calls == ["unassign"]
+    assert not (tmp_path / "job_out" / "HANDOFF_CLAIM").exists()  # The timer writes this first.
+
+
+def test_racing_releases_unassign_once():
+    calls: list[str] = []
+
+    def _slow() -> None:
+        calls.append("unassign")
+        time.sleep(0.05)
+
+    unassign = dbx.UnassignOnce(_slow)
+    threads = [threading.Thread(target=unassign) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert calls == ["unassign"]
 
 
 @pytest.mark.parametrize("reason", ["cancel", "wall limit"])

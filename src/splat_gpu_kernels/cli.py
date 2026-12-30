@@ -15,7 +15,6 @@ import os
 import shutil
 import signal
 import sqlite3
-import stat
 import sys
 import tarfile
 import threading
@@ -34,8 +33,10 @@ from .dropbox import (
     LEGACY_CLIENT_ACK_NAME,
     CheckpointSync,
     DriveDropbox,
+    UnassignOnce,
     atomic_write_json,
     emit_dropbox_warning,
+    open_regular_file,
     parse_dropbox,
     release_vm_at_wall_limit,
     sync_failure_report,
@@ -1281,18 +1282,16 @@ def _scalar_metrics(outcome: Any) -> dict[str, Any]:
     }
 
 
-def _with_checksum(artifact: dict[str, Any], output_dir: Path) -> dict[str, Any]:
-    """Add `sha256` and `byteCount`. Raises unless it is a regular file inside `output_dir`."""
-    path = Path(os.path.realpath(artifact.get("remotePath")))
-    if Path(os.path.realpath(output_dir)) not in path.parents or not path.is_file():
-        raise ValueError("not a regular file inside the output folder")
-    # The path is already resolved, so a symlink here was swapped in after the check.
-    flags = os.O_RDONLY
-    for name in ("O_NOFOLLOW", "O_NONBLOCK", "O_BINARY"):
-        flags |= getattr(os, name, 0)
-    with os.fdopen(os.open(path, flags), "rb") as reader:
-        if not stat.S_ISREG(os.fstat(reader.fileno()).st_mode):
-            raise ValueError("not a regular file")
+def _resolve_artifact(remote_path: Any, output_dir: Path) -> Path:
+    path = Path(os.path.realpath(remote_path))
+    if Path(os.path.realpath(output_dir)) not in path.parents:
+        raise ValueError("not inside the output folder")
+    return path
+
+
+def _with_checksum(artifact: dict[str, Any], path: Path) -> dict[str, Any]:
+    """Add `sha256` and `byteCount` of the resolved `path`. Raises unless it is a regular file."""
+    with open_regular_file(path) as reader:
         if artifact.get("sha256") and artifact.get("byteCount") is not None:
             return artifact
         digest, byte_count = hashlib.sha256(), 0
@@ -1391,21 +1390,19 @@ def run_job_dir(
 
     exit_code, status = 1, "crashed"
     handoff = "disabled"
-
-    def _arm_backstop() -> None:
-        # Covers a stage or a Drive copy that hangs and never gets to the release below.
-        timer = threading.Timer(
-            WALL_LIMIT_BACKSTOP_SECONDS,
-            lambda: release_vm_at_wall_limit(None, output_dir, emit_fn=writer.emit),
-        )
-        timer.daemon = True
-        timer.start()
+    unassign = UnassignOnce()
+    # Covers a stage or a Drive copy that hangs at the time limit and never gets to the release below.
+    backstop = threading.Timer(
+        WALL_LIMIT_BACKSTOP_SECONDS,
+        lambda: release_vm_at_wall_limit(None, output_dir, emit_fn=writer.emit, unassign_fn=unassign),
+    )
+    backstop.daemon = True
 
     watcher = _StopWatcher(
         output_dir,
         max_wall_seconds=max_wall_seconds,
         poll_seconds=stop_poll_seconds,
-        on_wall_limit=_arm_backstop,
+        on_wall_limit=backstop.start,
     )
     stage: str | None = None
     job_id = ""
@@ -1425,11 +1422,12 @@ def run_job_dir(
         artifact = event.get("remoteArtifact")
         if isinstance(artifact, dict):
             try:
-                event = {**event, "remoteArtifact": _with_checksum(artifact, output_dir)}
+                path = _resolve_artifact(artifact.get("remotePath"), output_dir)
+                event = {**event, "remoteArtifact": _with_checksum(artifact, path)}
             except (OSError, ValueError, TypeError) as exc:
                 detail = f"Skipped the artifact {artifact.get('label')}: {exc}"
                 return writer.emit({"kind": "warning", "phase": event["phase"], "detail": detail})
-            path, kind = Path(artifact["remotePath"]), str(artifact["kind"])
+            kind = str(artifact["kind"])
             if event.get("phase") == "exporting":
                 final_artifacts[path] = kind
             elif kind == "preview-splat":
@@ -1562,13 +1560,21 @@ def run_job_dir(
         if dropbox is not None and drive_marker is not None and not watcher.wall_limit_ev.is_set():
             handoff = "interrupted"
             handoff = wait_for_client_claim_or_unassign(
-                dropbox, output_dir, marker_name=drive_marker, emit_fn=writer.emit
+                dropbox,
+                output_dir,
+                marker_name=drive_marker,
+                emit_fn=writer.emit,
+                unassign_fn=unassign,
             )
     finally:
         try:
             if watcher.wall_limit_ev.is_set():
-                handoff = release_vm_at_wall_limit(dropbox, output_dir, emit_fn=writer.emit)
+                handoff = release_vm_at_wall_limit(
+                    dropbox, output_dir, emit_fn=writer.emit, unassign_fn=unassign
+                )
         finally:
+            # A foreground kernel outlives this job, so nothing may fire in it later.
+            backstop.cancel()
             # Last, so a client that sees it knows the kernel is about to be idle.
             write_exit_status(output_dir, exit_code, status, handoff)
     return exit_code
