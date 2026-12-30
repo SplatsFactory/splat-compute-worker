@@ -1,14 +1,16 @@
-"""Unit tests for the modular stateless `splat_gpu_kernels` package and compatibility shims."""
+"""Unit tests for the modular stateless `splat_gpu_kernels` package."""
 
 from __future__ import annotations
 
 import ast
+import hashlib
 import io
 import json
 import math
 import sqlite3
 import struct
 import sys
+import tarfile
 import threading
 import types
 from pathlib import Path
@@ -289,28 +291,177 @@ def test_stateless_cli_dispatch_and_events_flags(tmp_path: Path, monkeypatch):
     assert '"kind":"failed"' in bad_raw
 
 
-def test_compatibility_shims_reexport_splat_gpu_kernels():
-    from splat_compute_worker import (
-        colmap_utils,
-        cuda_refine,
-        cuda_train,
-        preview,
-        refine,
-        remote_payload,
+def test_sparse_points_to_sh0_preview_ply_layout_and_identity_quaternion(tmp_path: Path):
+    out = tmp_path / "sparse.ply"
+    pts = [(0.0, 0.0, 0.0, 255, 0, 0), (1.0, 2.0, 3.0, 0, 255, 128)]
+    written = preview_ply.write_sparse_points_as_splat_ply(out, pts)
+    assert written == 2
+    raw = out.read_bytes()
+    header_end = raw.index(b"end_header\n") + len(b"end_header\n")
+    payload = raw[header_end:]
+    assert len(payload) == 2 * 14 * 4
+    first_vertex = struct.unpack("<14f", payload[:56])
+    assert first_vertex[0:3] == (0.0, 0.0, 0.0)
+    assert first_vertex[10:14] == (1.0, 0.0, 0.0, 0.0)
+
+
+def test_safe_extract_tar_rejects_traversal_and_symlinks(tmp_path: Path):
+    bad_tar = tmp_path / "evil.tar"
+    with tarfile.open(bad_tar, "w") as tar:
+        info = tarfile.TarInfo("../escape.txt")
+        data = b"pwn"
+        info.size = len(data)
+        tar.addfile(info, io.BytesIO(data))
+    with pytest.raises(ValueError, match="Unsafe tar path"):
+        undistort.safe_extract_tar(bad_tar, tmp_path / "out")
+
+    link_tar = tmp_path / "link.tar"
+    with tarfile.open(link_tar, "w") as tar:
+        info = tarfile.TarInfo("sym")
+        info.type = tarfile.SYMTYPE
+        info.linkname = "/etc/passwd"
+        tar.addfile(info)
+    with pytest.raises(ValueError, match="Unsupported tar entry"):
+        undistort.safe_extract_tar(link_tar, tmp_path / "out2")
+
+
+def test_wheels_ensure_packages_import_mapping_and_purge(tmp_path: Path, monkeypatch):
+    emitted: list[dict[str, Any]] = []
+    install_calls: list[list[str]] = []
+    monkeypatch.setitem(sys.modules, "pycolmap", types.SimpleNamespace())  # pycolmap-cuda12 satisfied
+    monkeypatch.setitem(sys.modules, "PIL", types.SimpleNamespace())  # pillow satisfied
+    monkeypatch.setitem(sys.modules, "pytorch_msssim", None)  # import of None raises ImportError
+
+    wheels.ensure_packages(
+        ["pycolmap-cuda12", "pillow", "pytorch-msssim"],
+        emit_fn=emitted.append,
+        check_call=lambda cmd: install_calls.append(list(cmd)),
     )
 
-    assert preview.write_sh0_preview_ply is preview_ply.write_sh0_preview_ply
-    assert colmap_utils.extract_features_grouped is camera_groups.extract_features_grouped
-    assert colmap_utils.run_two_stage_exhaustive_matching is matching.run_two_stage_exhaustive_matching
-    assert colmap_utils.undistort_colmap_to_pinhole is undistort.undistort_colmap_to_pinhole
-    assert refine.validate_splat_ply_file is ply_io.validate_splat_ply_file
-    assert refine.build_fill_angles_trajectories is geometry.build_fill_angles_trajectories
-    assert refine.execute_sequential_refine_rounds is pipeline.execute_sequential_refine_rounds
-    assert refine.DifixRefEnhancer is DifixRefEnhancer
-    assert cuda_refine.cuda_phase_a_render is distill.cuda_phase_a_render
-    assert cuda_train is gsplat_trainer
-    assert remote_payload.PREBUILT_GSPLAT_WHEELS == wheels.PREBUILT_GSPLAT_WHEELS
-    assert remote_payload.COLAB_SUPPORTED_REFINE_MODELS == colab_bootstrap.COLAB_SUPPORTED_REFINE_MODELS
+    flat = [arg for call in install_calls for arg in call]
+    assert "pytorch-msssim" in flat
+    assert "pycolmap-cuda12" not in flat
+    assert "pillow" not in flat
+    assert any("gsplat CUDA kernels compile on first use" in ev.get("detail", "") for ev in emitted)
+
+    # Verify ensure_packages purges stale sys.modules entries for newly installed packages.
+    monkeypatch.setitem(sys.modules, "fake_stale_pkg", None)
+    monkeypatch.setitem(sys.modules, "fake_stale_pkg.submod", types.SimpleNamespace(old=True))
+    purge_calls: list[list[str]] = []
+    wheels.ensure_packages(
+        ["fake-stale-pkg"],
+        check_call=lambda cmd: purge_calls.append(list(cmd)),
+    )
+    assert len(purge_calls) == 1
+    assert "fake-stale-pkg" in purge_calls[0]
+    assert "fake_stale_pkg" not in sys.modules
+    assert "fake_stale_pkg.submod" not in sys.modules
+
+
+def test_prebuilt_gsplat_wheel_resolution_and_sha_verified_fallback(tmp_path: Path, monkeypatch):
+    # 1. Exact ABI match for Colab cp313 + torch 2.14.x + CUDA 13.0 on Linux x86_64.
+    spec = wheels.resolve_prebuilt_gsplat_wheel(
+        python_tag="cp313",
+        torch_version="2.14.1+cu130",
+        cuda_version="13.0",
+        machine="x86_64",
+        system_name="Linux",
+    )
+    assert spec is not None
+    assert spec["filename"] == "gsplat-1.5.3-cp313-cp313-linux_x86_64.whl"
+    assert spec["url"].startswith("https://github.com/SplatsFactory/splat-compute-worker/releases/download/")
+    assert len(spec["sha256"]) == 64
+
+    # 2. Mismatched PyTorch/Python/OS or explicit opt-out returns None (safe JIT fallback).
+    assert (
+        wheels.resolve_prebuilt_gsplat_wheel(
+            python_tag="cp313", torch_version="2.15.0+cu130", cuda_version="13.0", machine="x86_64", system_name="Linux"
+        )
+        is None
+    )
+    assert (
+        wheels.resolve_prebuilt_gsplat_wheel(
+            python_tag="cp312", torch_version="2.14.1+cu130", cuda_version="13.0", machine="x86_64", system_name="Linux"
+        )
+        is None
+    )
+    assert (
+        wheels.resolve_prebuilt_gsplat_wheel(
+            python_tag="cp313", torch_version="2.14.1+cu130", cuda_version="13.0", machine="x86_64", system_name="Darwin"
+        )
+        is None
+    )
+
+    monkeypatch.setenv("SPLAT_DISABLE_PREBUILT_GSPLAT", "1")
+    assert (
+        wheels.resolve_prebuilt_gsplat_wheel(
+            python_tag="cp313", torch_version="2.14.1+cu130", cuda_version="13.0", machine="x86_64", system_name="Linux"
+        )
+        is None
+    )
+    monkeypatch.delenv("SPLAT_DISABLE_PREBUILT_GSPLAT")
+
+    # 3. Happy path: verified wheel installs via pip without reinstalling gsplat from PyPI.
+    wheel_bytes = b"fake-aot-gsplat-wheel-binary"
+    wheel_sha = hashlib.sha256(wheel_bytes).hexdigest()
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.close()
+
+    fake_site = tmp_path / "fake_site"
+    pip_calls: list[list[str]] = []
+
+    def _fake_pip(cmd: list[str]) -> None:
+        pip_calls.append(list(cmd))
+        if any(str(arg).endswith(".whl") for arg in cmd):
+            pkg_dir = fake_site / "gsplat" / "cuda"
+            pkg_dir.mkdir(parents=True, exist_ok=True)
+            (fake_site / "gsplat" / "__init__.py").write_text("", encoding="utf-8")
+            (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+            (pkg_dir / "_backend.py").write_text("_C = object()\n", encoding="utf-8")
+            monkeypatch.syspath_prepend(str(fake_site))
+
+    monkeypatch.setitem(sys.modules, "gsplat", None)
+    monkeypatch.setitem(sys.modules, "pytorch_msssim", None)
+    ok_events: list[dict[str, Any]] = []
+    wheel_spec = {
+        "filename": "gsplat-1.5.3-cp313-cp313-linux_x86_64.whl",
+        "url": "https://example.test/g.whl",
+        "sha256": wheel_sha,
+    }
+    wheels.ensure_packages(
+        ["gsplat", "pytorch-msssim"],
+        emit_fn=ok_events.append,
+        resolve_wheel_fn=lambda: wheel_spec,
+        urlopen=lambda req, timeout=120: _FakeResp(wheel_bytes),
+        check_call=_fake_pip,
+    )
+    assert len(pip_calls) == 2
+    assert pip_calls[0][-1].endswith("gsplat-1.5.3-cp313-cp313-linux_x86_64.whl")
+    assert pip_calls[1][-1] == "pytorch-msssim"
+    assert "gsplat" not in pip_calls[1]
+    assert any("prebuilt AOT CUDA gsplat wheel ready" in ev.get("detail", "") for ev in ok_events)
+
+    # 4. SHA-256 mismatch warns and falls back cleanly to standard PyPI gsplat.
+    fb_calls: list[list[str]] = []
+    fb_events: list[dict[str, Any]] = []
+    monkeypatch.setitem(sys.modules, "gsplat", None)
+    monkeypatch.setitem(sys.modules, "pytorch_msssim", None)
+    wheels.ensure_packages(
+        ["gsplat", "pytorch-msssim"],
+        emit_fn=fb_events.append,
+        resolve_wheel_fn=lambda: wheel_spec,
+        urlopen=lambda req, timeout=120: _FakeResp(b"corrupted-bytes"),
+        check_call=lambda cmd: fb_calls.append(list(cmd)),
+    )
+    assert len(fb_calls) == 1
+    assert "gsplat" in fb_calls[0] and "pytorch-msssim" in fb_calls[0]
+    fb_text = "\n".join(ev.get("detail", "") for ev in fb_events)
+    assert "SHA-256 mismatch" in fb_text and "falling back" in fb_text
 
 
 def test_compute_knn_initial_scales_ckdtree_fallback_and_edge_cases(monkeypatch):

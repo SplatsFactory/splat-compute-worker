@@ -131,6 +131,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument(
         "--out",
+        "--output",
+        dest="out",
         type=Path,
         default=Path("dist/splat-colab-payload.pyz"),
         help="Output .pyz path (default: dist/splat-colab-payload.pyz).",

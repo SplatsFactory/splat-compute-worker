@@ -2,9 +2,6 @@
 
 Cross-platform remote GPU worker daemon, wire contract, and modular CUDA compute kernels implementing **Splats Compute HTTP v1** for [Splats Factory](https://github.com/benwilliams0540/Splats).
 
-> [!WARNING]
-> **Deprecation notice (`splats-colab-bridge`):** The legacy local Python `splats-colab-bridge` daemon (`src/splat_compute_worker/colab_bridge.py`) is **deprecated** for macOS users and superseded by native direct Google Colab execution inside **Splats Factory** (which uploads and runs `splat-colab-payload.pyz` directly without a local bridge daemon). The bridge remains temporarily available during final live L4 E2E validation and will be removed in a follow-up release.
-
 ## 3-Layer Architecture
 
 One versioned contract fronts every local and remote NVIDIA GPU runtime:
@@ -96,34 +93,10 @@ cargo run --manifest-path rust/Cargo.toml --bin splat-worker -- \
 
 ---
 
-## Deprecated: Legacy `splats-colab-bridge`
-
-> [!CAUTION]
-> **Deprecated:** New macOS setups should use **direct Google Colab inside Splats Factory** instead of installing `splats-colab-bridge`. The commands below are retained only for existing users until live L4 E2E migration completes.
-
-<details>
-<summary>Legacy <code>splats-colab-bridge</code> reference (Python 3.12+)</summary>
-
-```bash
-uv tool install --python 3.13 --with-executables-from google-colab-cli \
-  "splat-compute-worker[colab] @ git+https://github.com/SplatsFactory/splat-compute-worker.git"
-
-splats-colab-bridge doctor
-splats-colab-bridge
-splats-colab-bridge token
-```
-
-- Enforces loopback-only binding (`127.0.0.1`, `localhost`, `::1`) and a `0600` bearer token at `~/.config/splats-colab-bridge/token`.
-- Tracks owned sessions in `owned_sessions.json` and calls `colab stop -s <session>` on job finish, failure, cancel, and clean exit (cannot stop sessions if your Mac sleeps, loses power, or is `SIGKILL`ed—always check `colab sessions` after an unexpected interruption).
-
-</details>
-
----
-
 ## Development & Verification
 
 ```bash
-# Python contract, kernel & legacy bridge tests
+# Python contract, kernel & payload tests
 uv run --extra dev pytest -q
 
 # Rust workspace tests, Clippy & Windows cross-check

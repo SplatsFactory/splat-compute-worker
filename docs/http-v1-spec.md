@@ -2,7 +2,7 @@
 
 Version: `1`
 
-This contract is shared verbatim by `splat-compute-worker`, `splats-colab-bridge`, and Splats Lab's `SplatHTTPComputeClient`.
+This contract is shared verbatim by Rust `splat-worker` and Splats Factory's `SplatHTTPComputeClient`.
 
 ## Authentication
 
@@ -12,7 +12,7 @@ Every endpoint except `GET /v1/health` requires:
 Authorization: Bearer <token>
 ```
 
-The token is persisted at `0600` (`~/.config/splats-colab-bridge/token`) for `splats-colab-bridge`, or supplied via `--token` / environment variable on `splat-compute-worker`.
+The token is supplied via `--token` or `SPLAT_WORKER_TOKEN` on `splat-worker`.
 
 ## Request limits
 
@@ -65,11 +65,11 @@ Optional additive `refine` fields under `protocolVersion: 1`:
 - `capabilities.refine`: list of installed/enabled refine model IDs (e.g. `[]`, `["difix_ref"]`, or `["mock"]`). Workers only advertise models that are installed and enabled.
 - `refineModels`: descriptor objects for each advertised model with `id`, `modes`, `license` (`"non-commercial"` | `"commercial"`), `requiresReferenceFrames`, and `requiresReconstruction`.
 
-When hardware details are not known ahead of provisioning (for example `colab-bridge`), `vramTotalBytes` and `driverVersion` are `null`. If the `colab` CLI binary is missing, `ok` is `false` with a `reason` string and compute capabilities set to `false` (with `capabilities.refine: []` and `refineModels: []`).
+When hardware details are not known ahead of provisioning, `vramTotalBytes` and `driverVersion` are `null`. If required compute runtimes are missing, `ok` is `false` with a `reason` string and compute capabilities set to `false` (with `capabilities.refine: []` and `refineModels: []`).
 
 ### `GET /v1/status`
 
-Authenticated provider status probe (requires `Authorization: Bearer <token>`). For `colab-bridge`, runs a single non-interactive `colab usage` probe (`stdin=/dev/null`, cached for 30 seconds) and returns `null` for any unknown numeric fields:
+Authenticated provider status probe (requires `Authorization: Bearer <token>`). Returns provider readiness and optional provider-specific status fields (retaining the optional `colab` object in the v1 wire schema for backward compatibility):
 
 ```json
 {
