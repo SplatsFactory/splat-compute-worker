@@ -38,7 +38,23 @@ Consumers validate payloads in two layers:
 - Rust `splat-worker` validates HTTP v1 submissions and passes a `KernelJobInput` JSON document to `splat-gpu-kernels` with resolved `inputDir`, `outputDir`, and normalized `submission`.
 - Python `splat-gpu-kernels` emits one `KernelNDJSONEvent` JSON object per line.
 - For artifacts, kernels emit `kernelArtifact` (relative path under `outputDir`); the host hashes (`sha256`), sizes (`byteCount`), registers an `ArtifactMetadata` record, assigns a monotonic `sequence`, and emits a standard HTTP v1 `JobEvent` over SSE.
-- Stateless Colab `.pyz` kernels emit `remoteArtifact` (`remotePath`) using the same schema.
+- Stateless Colab `.pyz` kernels emit `remoteArtifact` (`remotePath`) using the same schema, with `sha256` and `byteCount` filled in. An artifact that is not a regular file inside the output directory becomes a `warning` event instead.
+
+### Files a client can use while the Colab kernel is busy
+
+When the payload runs in the foreground of the Colab kernel, a client can only upload and download files (Jupyter `/api/contents`). In the output directory:
+
+| File | Written by | Meaning |
+| --- | --- | --- |
+| `events.jsonl` | payload | Every event so far. |
+| `CANCEL` | client | Stop the job. Its content is ignored. The job ends with a `cancelled` event and exit code 130. |
+| `CLIENT_CLAIM` | client | Asks to keep the VM; see [who releases the VM](#who-releases-the-vm-handoff_claim). |
+| `DONE` | payload | The terminal event is in `events.jsonl`. |
+| `EXIT_STATUS` | payload | Written after `DONE` and before the VM can be released: `{"exitCode", "outcome", "endedAt"}`, where `outcome` is `succeeded`, `failed`, `cancelled` or `crashed`. |
+
+The payload deletes any earlier `CANCEL`, `CLIENT_CLAIM`, `HANDOFF_CLAIM` and `EXIT_STATUS` when it starts, so upload only after the job's first event.
+
+The payload stops itself after 12 hours (`--max-wall-seconds`, 0 disables) with a `failed` event. Training and refining stop at the next step or view, so a camera undistortion already running finishes first.
 
 ### Google Drive drop-box (`driveDropbox`, Colab payload only)
 
@@ -56,6 +72,8 @@ If `selfUnassignGraceSeconds > 0`, the client and the payload race to create `HA
 
 - **Client:** after the terminal event, create it with the text `client` before downloading. If it already exists, download nothing from the VM and recover from Drive. The file may be empty for a moment, so go by whether the create succeeded, not by its text.
 - **Payload:** after the grace period, create it with the text `worker`, flush Drive and unassign the VM. If the client got there first, exit and leave the VM to the client.
+- **Client that can only upload:** an upload overwrites, so never upload `HANDOFF_CLAIM`. Upload `CLIENT_CLAIM`, then wait for `HANDOFF_CLAIM`: `client` means the VM is yours, `worker` means recover from Drive. The payload creates it either way.
+- After the 12-hour limit the payload skips the grace period, even one of 0: it looks for a client once, then releases the VM.
 - If the flush fails, the payload removes its claim and leaves the VM running, so a client can still claim it.
 
 The VM is also left running when it may hold the only copy of something: the Drive sync failed, or a `reconstruct` or `refine` job failed. A failed `train` job does release the VM once `failure.json` and its newest checkpoint are on Drive.

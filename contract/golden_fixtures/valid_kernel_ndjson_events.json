@@ -56,6 +56,22 @@
   },
   {
     "protocolVersion": 1,
+    "occurredAt": "2026-12-29T10:04:50Z",
+    "kind": "artifact",
+    "stage": "train",
+    "phase": "exporting",
+    "detail": "Final trained PLY ready",
+    "remoteArtifact": {
+      "kind": "splat-ply",
+      "label": "colab_gsplat_15000.ply",
+      "remotePath": "/content/job_out/colab_gsplat_15000.ply",
+      "step": 15000,
+      "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+      "byteCount": 708000000
+    }
+  },
+  {
+    "protocolVersion": 1,
     "occurredAt": "2026-12-29T10:05:00Z",
     "kind": "log",
     "stage": "train",

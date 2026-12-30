@@ -8,7 +8,9 @@ when present), writes artifacts to `<output-dir>`, and emits redacted NDJSON eve
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import multiprocessing
 import os
 import sqlite3
 import sys
@@ -21,19 +23,22 @@ from pathlib import Path
 from typing import Any, Callable, Collection, Sequence
 
 from .dropbox import (
+    CLIENT_CLAIM_NAME,
+    COPY_CHUNK_BYTES,
     DRIVE_DONE_NAME,
     FAILURE_NAME,
     HANDOFF_CLAIM_NAME,
     LEGACY_CLIENT_ACK_NAME,
     CheckpointSync,
     DriveDropbox,
+    atomic_write_json,
     emit_dropbox_warning,
     parse_dropbox,
     sync_failure_report,
     sync_final_artifacts,
     wait_for_client_claim_or_unassign,
 )
-from .events import EventWriter, query_nvidia_gpu, redact_secrets
+from .events import EventWriter, query_nvidia_gpu, redact_secrets, utc_now_iso
 from .reconstruct import (
     camera_intrinsics,
     cluster_stats,
@@ -73,6 +78,19 @@ from .refine import (
 )
 from .train import run_gsplat_training, write_sparse_points_as_splat_ply
 from .wheels import ensure_packages
+
+CANCEL_NAME = "CANCEL"
+EXIT_STATUS_NAME = "EXIT_STATUS"
+WALL_LIMIT_DETAIL = "Stopped at the 12-hour Google Colab safety limit."
+
+
+class JobStopped(Exception):
+    """The job ended early because of `CANCEL` or the wall-clock limit."""
+
+
+def _raise_if_stopped(cancel_ev: threading.Event | None) -> None:
+    if cancel_ev is not None and cancel_ev.is_set():
+        raise JobStopped
 
 
 def ensure_cuda_arch_env() -> None:
@@ -177,6 +195,77 @@ def start_matching_heartbeat(
     return stop_ev, thread
 
 
+def _reconstruct_child(
+    sender: Any, submission: dict[str, Any], inputs_dir: Path, output_dir: Path, install_missing: bool
+) -> None:
+    lock = threading.Lock()  # The matching heartbeat emits from its own thread.
+
+    def _send(kind: str, payload: Any) -> None:
+        with lock:
+            sender.send((kind, payload))
+
+    def _emit(event: dict[str, Any]) -> None:
+        _send("event", event)
+
+    try:
+        summary = run_reconstruct_job(
+            submission,
+            inputs_dir=inputs_dir,
+            output_dir=output_dir,
+            emit_fn=_emit,
+            ensure_packages_fn=(
+                (lambda pkgs: ensure_packages(pkgs, emit_fn=_emit)) if install_missing else None
+            ),
+        )
+        _send("summary", summary)
+    except Exception as exc:
+        _send("error", (str(exc), traceback.format_exc()))
+
+
+def _run_reconstruct_in_child(
+    submission: dict[str, Any],
+    *,
+    inputs_dir: Path,
+    output_dir: Path,
+    emit_fn: Callable[[dict[str, Any]], Any],
+    install_missing: bool,
+    cancel_ev: threading.Event,
+) -> dict[str, Any]:
+    """Run COLMAP in its own process, because one of its calls can take hours and cannot be interrupted."""
+    context = multiprocessing.get_context("spawn")
+    receiver, sender = context.Pipe(duplex=False)
+    child = context.Process(
+        target=_reconstruct_child,
+        args=(sender, submission, inputs_dir, output_dir, install_missing),
+        daemon=True,
+    )
+    child.start()
+    sender.close()  # Otherwise a dead child would never read as end-of-file.
+    try:
+        while True:
+            _raise_if_stopped(cancel_ev)
+            if not receiver.poll(0.2):
+                continue
+            kind, payload = receiver.recv()
+            if kind == "event":
+                emit_fn(payload)
+            elif kind == "summary":
+                return payload
+            else:
+                detail, child_traceback = payload
+                raise RuntimeError(detail) from RuntimeError(child_traceback)
+    except (EOFError, BrokenPipeError):  # Windows reports a dead child as a broken pipe.
+        child.join()
+        raise RuntimeError(f"COLMAP stopped unexpectedly (exit code {child.exitcode})") from None
+    finally:
+        child.terminate()
+        child.join(timeout=5)
+        if child.is_alive():
+            child.kill()
+            child.join()
+        receiver.close()
+
+
 def run_reconstruct_job(
     submission: dict[str, Any],
     *,
@@ -186,8 +275,21 @@ def run_reconstruct_job(
     query_gpu_fn: Callable[[], dict[str, Any]] = query_nvidia_gpu,
     ensure_packages_fn: Callable[[Sequence[str]], None] | None = None,
     write_sparse_snapshot_fn: Callable[[Path, Any], None] = _default_write_sparse_snapshot,
+    cancel_ev: threading.Event | None = None,
 ) -> dict[str, Any]:
-    """Execute COLMAP/GLOMAP sparse reconstruction and emit NDJSON progress + artifacts."""
+    """Execute COLMAP/GLOMAP sparse reconstruction and emit NDJSON progress + artifacts.
+
+    With `cancel_ev` the work runs in a child process that setting the event terminates.
+    """
+    if cancel_ev is not None:
+        return _run_reconstruct_in_child(
+            submission,
+            inputs_dir=inputs_dir,
+            output_dir=output_dir,
+            emit_fn=emit_fn,
+            install_missing=ensure_packages_fn is not None,
+            cancel_ev=cancel_ev,
+        )
     if ensure_packages_fn is not None:
         ensure_packages_fn(["pycolmap-cuda12", "numpy"])
     import numpy as np
@@ -410,10 +512,12 @@ def run_train_job(
     final_ply_prefix: str = "gsplat",
     finished_detail_suffix: str = "on GPU",
     checkpoints: CheckpointSync | None = None,
+    cancel_ev: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Execute unified gsplat MCMC training and emit NDJSON progress + preview/final artifacts."""
     if ensure_packages_fn is not None:
         ensure_packages_fn(["pycolmap", "gsplat", "pytorch-msssim", "pillow"])
+    _raise_if_stopped(cancel_ev)
     ensure_cuda_arch_fn()
 
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -515,7 +619,10 @@ def run_train_job(
         checkpoint_interval=checkpoints.dropbox.checkpoint_interval_steps if checkpoints else 0,
         on_checkpoint=checkpoints.save if checkpoints else None,
         on_warning=lambda detail: emit_fn({"kind": "warning", "phase": "training", "detail": detail}),
+        cancel_ev=cancel_ev,
     )
+    if outcome["cancelled"]:
+        raise JobStopped
     final_ply: Path = outcome["finalPly"]
     emit_fn(
         {
@@ -552,6 +659,7 @@ def run_refine_job(
     supported_models: Collection[str] | None = None,
     runtime_label: str = "GPU",
     final_ply_prefix: str = "refined",
+    cancel_ev: threading.Event | None = None,
 ) -> dict[str, Any]:
     """24 GB L4 safe sequential refine pipeline (Phase A Render -> Phase B Enhance -> Phase C Distill)."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -587,6 +695,7 @@ def run_refine_job(
                 "einops",
             ]
         )
+    _raise_if_stopped(cancel_ev)
 
     import pycolmap
     from PIL import Image
@@ -756,6 +865,7 @@ def run_refine_job(
     )
     working_res = baseline_eval_cfg[0]
     _emit_vram_checkpoint("baseline_eval")
+    _raise_if_stopped(cancel_ev)
 
     num_rounds = max(1, len(rounds_cands))
     steps_per_round = max(1, total_steps // num_rounds)
@@ -841,11 +951,11 @@ def run_refine_job(
         r_dir.mkdir(parents=True, exist_ok=True)
         reset_cuda_peak_memory_stats()
         (rendered_items, round_voids), working_res = run_with_oom_resolution_backoff(
-            lambda res: cuda_phase_a_render(cpu_params, cands, sh_deg, r_dir, res, chunked_camera=False),
+            lambda res: cuda_phase_a_render(cpu_params, cands, sh_deg, r_dir, res, cancel_ev, chunked_camera=False),
             initial_resolution=working_res,
             min_resolution=512,
             on_backoff=lambda o, n: _warn_backoff("render", o, n),
-            fallback_fn=lambda res: cuda_phase_a_render(cpu_params, cands, sh_deg, r_dir, res, chunked_camera=True),
+            fallback_fn=lambda res: cuda_phase_a_render(cpu_params, cands, sh_deg, r_dir, res, cancel_ev, chunked_camera=True),
             on_fallback=lambda r: _warn_fallback("render", r),
         )
         void_fracs.extend(round_voids)
@@ -873,13 +983,15 @@ def run_refine_job(
         reset_cuda_peak_memory_stats()
         enhanced_items, working_res = run_with_oom_resolution_backoff(
             lambda res: cuda_phase_b_enhance(
-                model_id, rendered_items, train_frames, e_dir, mode=mode, strength=strength, max_res=res, low_vram=False
+                model_id, rendered_items, train_frames, e_dir, mode=mode, strength=strength, max_res=res,
+                cancel_ev=cancel_ev, low_vram=False,
             ),
             initial_resolution=working_res,
             min_resolution=512,
             on_backoff=lambda o, n: _warn_backoff("enhance", o, n),
             fallback_fn=lambda res: cuda_phase_b_enhance(
-                model_id, rendered_items, train_frames, e_dir, mode=mode, strength=strength, max_res=res, low_vram=True
+                model_id, rendered_items, train_frames, e_dir, mode=mode, strength=strength, max_res=res,
+                cancel_ev=cancel_ev, low_vram=True,
             ),
             on_fallback=lambda r: _warn_fallback("enhance", r),
         )
@@ -914,6 +1026,7 @@ def run_refine_job(
                 steps=total_steps,
                 max_res=res,
                 on_progress=_progress,
+                cancel_ev=cancel_ev,
             ),
             initial_resolution=working_res,
             min_resolution=512,
@@ -948,6 +1061,7 @@ def run_refine_job(
                 model_id=model_id,
                 max_res=res,
                 t0=t0,
+                cancel_ev=cancel_ev,
                 active_region_fallback=False,
                 real_step_start=real_step_cursor,
                 enhanced_step_start=enhanced_step_cursor,
@@ -978,6 +1092,7 @@ def run_refine_job(
                 model_id=model_id,
                 max_res=res,
                 t0=t0,
+                cancel_ev=cancel_ev,
                 active_region_fallback=True,
                 real_step_start=real_step_cursor,
                 enhanced_step_start=enhanced_step_cursor,
@@ -1001,7 +1116,9 @@ def run_refine_job(
         enhance_phase=_phase_b,
         distill_phase=_phase_c_layer if mode == "repair_artifacts" else _phase_c,
         clear_cache=clear_cuda_cache,
+        is_cancelled=cancel_ev.is_set if cancel_ev is not None else None,
     )
+    _raise_if_stopped(cancel_ev)
 
     def _eval_post_at(target_res: int, target_chunked: bool) -> tuple[float | None, tuple[int, bool]]:
         start_r = min(working_res, target_res) if not target_chunked else target_res
@@ -1133,6 +1250,54 @@ def _scalar_metrics(outcome: Any) -> dict[str, Any]:
     }
 
 
+def _with_checksum(artifact: dict[str, Any], output_dir: Path) -> dict[str, Any]:
+    """Add `sha256` and `byteCount`. Raises OSError unless it is a regular file inside `output_dir`."""
+    path = Path(os.path.realpath(artifact["remotePath"]))
+    if Path(os.path.realpath(output_dir)) not in path.parents or not path.is_file():
+        raise OSError("not a regular file inside the output folder")
+    if artifact.get("sha256") and artifact.get("byteCount") is not None:
+        return artifact
+    digest, byte_count = hashlib.sha256(), 0
+    with path.open("rb") as reader:
+        while chunk := reader.read(COPY_CHUNK_BYTES):
+            digest.update(chunk)
+            byte_count += len(chunk)
+    return {**artifact, "sha256": digest.hexdigest(), "byteCount": byte_count}
+
+
+def write_exit_status(output_dir: Path, exit_code: int, outcome: str) -> None:
+    """Tell a client that can only download files how the worker ended."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(
+        output_dir / EXIT_STATUS_NAME,
+        {"exitCode": exit_code, "outcome": outcome, "endedAt": utc_now_iso()},
+    )
+
+
+def _start_stop_watcher(
+    output_dir: Path,
+    *,
+    cancel_ev: threading.Event,
+    wall_limit_ev: threading.Event,
+    max_wall_seconds: float,
+    poll_seconds: float,
+) -> threading.Event:
+    """Set `cancel_ev` once `CANCEL` appears or time runs out. Returns the event that ends the watch."""
+    done_ev = threading.Event()
+    started = time.monotonic()
+
+    def _loop() -> None:
+        while not done_ev.wait(poll_seconds):
+            if 0 < max_wall_seconds <= time.monotonic() - started:
+                wall_limit_ev.set()
+            if wall_limit_ev.is_set() or (output_dir / CANCEL_NAME).exists():
+                cancel_ev.set()
+                return
+
+    threading.Thread(target=_loop, name="stop-watcher", daemon=True).start()
+    return done_ev
+
+
 def run_job_dir(
     *,
     job_dir: Path,
@@ -1144,15 +1309,22 @@ def run_job_dir(
     runtime_label: str = "GPU",
     train_ply_prefix: str = "gsplat",
     refine_ply_prefix: str = "refined",
+    max_wall_seconds: float = 0,
+    stop_poll_seconds: float = 0.5,
 ) -> int:
-    """Execute one job directory (`submission.json` + inputs) and emit NDJSON events."""
+    """Execute one job directory (`submission.json` + inputs) and emit NDJSON events.
+
+    `<output_dir>/CANCEL` or `max_wall_seconds` (0 disables) stops it early.
+    """
     events_path = events_file if events_file is not None else (output_dir / "events.jsonl")
     writer = EventWriter(events_path=events_path)
     ensure_fn: Callable[[Sequence[str]], None] | None = (
         (lambda pkgs: ensure_packages(pkgs, emit_fn=writer.emit)) if install_missing else None
     )
 
-    exit_code = 0
+    exit_code, status = 1, "crashed"
+    cancel_ev, wall_limit_ev = threading.Event(), threading.Event()
+    watch_done: threading.Event | None = None
     stage: str | None = None
     job_id = ""
     dropbox: DriveDropbox | None = None
@@ -1170,6 +1342,11 @@ def run_job_dir(
             return event
         artifact = event.get("remoteArtifact")
         if isinstance(artifact, dict):
+            try:
+                event = {**event, "remoteArtifact": _with_checksum(artifact, output_dir)}
+            except OSError as exc:
+                detail = f"Skipped the artifact {artifact['label']}: {exc}"
+                return writer.emit({"kind": "warning", "phase": event["phase"], "detail": detail})
             path, kind = Path(artifact["remotePath"]), str(artifact["kind"])
             if event.get("phase") == "exporting":
                 final_artifacts[path] = kind
@@ -1206,9 +1383,22 @@ def run_job_dir(
         return None if leftovers else FAILURE_NAME
 
     try:
-        # A claim left by an earlier job in this folder must not decide this one.
-        for stale in (HANDOFF_CLAIM_NAME, LEGACY_CLIENT_ACK_NAME):
+        # A file left by an earlier job in this folder must not decide this one.
+        for stale in (
+            HANDOFF_CLAIM_NAME,
+            CLIENT_CLAIM_NAME,
+            LEGACY_CLIENT_ACK_NAME,
+            CANCEL_NAME,
+            EXIT_STATUS_NAME,
+        ):
             (output_dir / stale).unlink(missing_ok=True)
+        watch_done = _start_stop_watcher(
+            output_dir,
+            cancel_ev=cancel_ev,
+            wall_limit_ev=wall_limit_ev,
+            max_wall_seconds=max_wall_seconds,
+            poll_seconds=stop_poll_seconds,
+        )
         sub_path = job_dir / "submission.json"
         if not sub_path.is_file():
             raise FileNotFoundError(f"Missing submission.json in job directory: {job_dir}")
@@ -1227,6 +1417,7 @@ def run_job_dir(
                 output_dir=output_dir,
                 emit_fn=_emit,
                 ensure_packages_fn=ensure_fn,
+                cancel_ev=cancel_ev,
             )
         elif stage == "train":
             outcome = run_train_job(
@@ -1235,6 +1426,7 @@ def run_job_dir(
                 output_dir=output_dir,
                 emit_fn=_emit,
                 ensure_packages_fn=ensure_fn,
+                cancel_ev=cancel_ev,
                 final_ply_prefix=train_ply_prefix,
                 finished_detail_suffix=f"on {runtime_label} GPU",
                 checkpoints=checkpoints,
@@ -1246,6 +1438,7 @@ def run_job_dir(
                 output_dir=output_dir,
                 emit_fn=_emit,
                 ensure_packages_fn=ensure_fn,
+                cancel_ev=cancel_ev,
                 supported_models=supported_refine_models,
                 runtime_label=runtime_label,
                 final_ply_prefix=refine_ply_prefix,
@@ -1263,25 +1456,39 @@ def run_job_dir(
                 emit_fn=writer.emit,
             )
             drive_marker = DRIVE_DONE_NAME if synced else None
+        exit_code, status = 0, "succeeded"
     except Exception as exc:
-        safe_detail = redact_secrets(str(exc))
-        safe_tb = redact_secrets(traceback.format_exc())
-        terminal_event = {"kind": "failed", "phase": "failed", "detail": safe_detail}
-        sys.stderr.write(safe_tb)
-        sys.stderr.flush()
-        exit_code = 1
+        status, safe_tb = "failed", ""
+        if not isinstance(exc, JobStopped):
+            safe_detail = redact_secrets(str(exc))
+            safe_tb = redact_secrets(traceback.format_exc())
+            sys.stderr.write(safe_tb)
+            sys.stderr.flush()
+        elif wall_limit_ev.is_set():
+            safe_detail = WALL_LIMIT_DETAIL
+        else:
+            exit_code, status, safe_detail = 130, "cancelled", "Cancelled by the client."
+        terminal_event = {"kind": status, "phase": status, "detail": safe_detail}
         if dropbox is not None:
             drive_marker = _deliver_failure(safe_detail, safe_tb)
     finally:
+        if watch_done is not None:
+            watch_done.set()
         if terminal_event is not None:
             writer.emit(terminal_event)
         if done_file is not None:
             done_file.parent.mkdir(parents=True, exist_ok=True)
             done_file.write_text("1", encoding="utf-8")
+        # Before the handoff, which may take the VM and this file with it.
+        write_exit_status(output_dir, exit_code, status)
     # Never release a VM that still holds the only copy of something.
     if dropbox is not None and drive_marker is not None:
         wait_for_client_claim_or_unassign(
-            dropbox, output_dir, marker_name=drive_marker, emit_fn=writer.emit
+            dropbox,
+            output_dir,
+            marker_name=drive_marker,
+            emit_fn=writer.emit,
+            skip_grace=wall_limit_ev.is_set(),
         )
     return exit_code
 
@@ -1315,6 +1522,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Auto-install missing runtime Python packages (with prebuilt AOT CUDA gsplat wheel manifest).",
     )
+    run_p.add_argument(
+        "--max-wall-seconds",
+        type=float,
+        default=0,
+        help="Stop the job after this many seconds (default: 0, no limit).",
+    )
     return parser
 
 
@@ -1328,6 +1541,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             events_file=args.events_file,
             done_file=args.done_file,
             install_missing=bool(args.install_missing),
+            max_wall_seconds=args.max_wall_seconds,
         )
         return code
     return 2

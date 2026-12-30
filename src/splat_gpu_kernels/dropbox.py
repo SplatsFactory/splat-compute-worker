@@ -26,6 +26,7 @@ PROC_MOUNTS = Path("/proc/mounts")
 # `google.colab.drive` recognises its own mount by this filesystem type too.
 DRIVE_FS_TYPE_PREFIX = "fuse.drive"
 HANDOFF_CLAIM_NAME = "HANDOFF_CLAIM"
+CLIENT_CLAIM_NAME = "CLIENT_CLAIM"
 LEGACY_CLIENT_ACK_NAME = "CLIENT_ACK"
 DRIVE_DONE_NAME = "DRIVE_DONE"
 MANIFEST_NAME = "manifest.json"
@@ -434,47 +435,63 @@ def flush_drive(
     return True
 
 
+def _create_claim(path: Path, owner: bytes) -> None:
+    fd = _open_exclusive(path)
+    try:
+        os.write(fd, owner)
+    except OSError:
+        pass  # Creating the file is the claim; its text only says who won.
+    finally:
+        os.close(fd)
+
+
 def wait_for_client_claim_or_unassign(
     dropbox: DriveDropbox,
     output_dir: Path,
     *,
     marker_name: str,
     emit_fn: EmitFn,
+    skip_grace: bool = False,
     poll_seconds: float = 2.0,
     flush_fn: Callable[[], None] = _colab_flush,
     unassign_fn: Callable[[], None] = _colab_unassign,
 ) -> str:
     """Give an awake client time to claim the VM, then claim it for the worker and release it.
 
-    Whoever creates `<output_dir>/HANDOFF_CLAIM` exclusively owns the VM's fate. Call only after
-    `DONE` and the Drive marker (`DRIVE_DONE` or `failure.json`) exist. Returns `disabled`,
+    Whoever creates `<output_dir>/HANDOFF_CLAIM` exclusively owns the VM's fate. A client that can
+    only upload, which overwrites, asks with `CLIENT_CLAIM` and this creates `HANDOFF_CLAIM` for it.
+    `skip_grace` checks for a client once and never waits, even when the grace period is 0. Call only
+    after `DONE` and the Drive marker (`DRIVE_DONE` or `failure.json`) exist. Returns `disabled`,
     `client_claimed`, `self_unassigned`, or `unassign_failed`.
     """
     grace = dropbox.self_unassign_grace_seconds
-    if grace <= 0:
+    if skip_grace:
+        grace = 0
+    elif grace <= 0:
         return "disabled"
     claim = output_dir / HANDOFF_CLAIM_NAME
+    client_claim = output_dir / CLIENT_CLAIM_NAME
     legacy_ack = output_dir / LEGACY_CLIENT_ACK_NAME
     deadline = time.monotonic() + grace
-    while (remaining := deadline - time.monotonic()) > 0:
+    while True:
         if os.path.lexists(claim) or legacy_ack.exists():
             return "client_claimed"
+        client_asked = client_claim.is_file()
+        remaining = deadline - time.monotonic()
+        if client_asked or remaining <= 0:
+            break
         time.sleep(min(poll_seconds, remaining))
 
     try:
-        fd = _open_exclusive(claim)
+        _create_claim(claim, b"client" if client_asked else b"worker")
     except FileExistsError:
         return "client_claimed"
     except OSError as exc:
         detail = f"Could not claim the VM, so it was left running: {exc}"
         emit_dropbox_warning(emit_fn, detail, phase="completed")
         return "unassign_failed"
-    try:
-        os.write(fd, b"worker")
-    except OSError:
-        pass  # Creating the file is the claim; its text only says who won.
-    finally:
-        os.close(fd)
+    if client_asked:
+        return "client_claimed"
 
     if legacy_ack.exists():
         _unlink_quietly(claim)

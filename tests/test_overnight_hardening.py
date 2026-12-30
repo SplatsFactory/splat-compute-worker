@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 
 from splat_gpu_kernels import cli as kernels_cli
+from splat_gpu_kernels import colab_bootstrap
 from splat_gpu_kernels import dropbox as dbx
 from splat_gpu_kernels.train import gsplat_trainer
 from test_contract_conformance import SCHEMA_PATH, _load_json, _validate_def
@@ -689,6 +690,43 @@ def test_worker_wins_then_flushes_and_unassigns(handoff: _Handoff):
     assert handoff.claim.read_text() == "worker"
 
 
+@pytest.mark.parametrize("polls_before_upload", [0, 1, 2])
+def test_uploaded_client_claim_is_confirmed_and_keeps_the_vm(
+    handoff: _Handoff, monkeypatch, polls_before_upload: int
+):
+    """The last case uploads during the final wait, after which the grace period is over."""
+    handoff.box = dbx.DriveDropbox(handoff.box.directory, self_unassign_grace_seconds=2)
+    advance, polls = dbx.time.sleep, []
+
+    def _upload() -> None:
+        if len(polls) == polls_before_upload:
+            (handoff.out / "CLIENT_CLAIM").write_text("client")
+
+    def _sleep(seconds: float) -> None:
+        advance(seconds)
+        polls.append(seconds)
+        _upload()
+
+    monkeypatch.setattr(dbx.time, "sleep", _sleep)
+    _upload()
+    assert handoff.run() == "client_claimed"
+    assert len(polls) == polls_before_upload
+    assert handoff.calls == []
+    assert handoff.claim.read_text() == "client"
+
+
+@pytest.mark.parametrize("grace", [0, 3600])
+@pytest.mark.parametrize("client_asked", [False, True])
+def test_skip_grace_decides_at_once(handoff: _Handoff, monkeypatch, grace: int, client_asked: bool):
+    handoff.box = dbx.DriveDropbox(handoff.box.directory, self_unassign_grace_seconds=grace)
+    monkeypatch.setattr(dbx.time, "sleep", lambda seconds: pytest.fail("waited"))
+    if client_asked:
+        (handoff.out / "CLIENT_CLAIM").write_text("client")
+    assert handoff.run(skip_grace=True) == ("client_claimed" if client_asked else "self_unassigned")
+    assert handoff.calls == ([] if client_asked else ["flush", "unassign"])
+    assert handoff.claim.read_text() == ("client" if client_asked else "worker")
+
+
 def test_failed_flush_keeps_the_vm_and_gives_up_the_claim(handoff: _Handoff):
     assert handoff.run(flush_fn=lambda: _raise(ValueError("flush failed"))) == "unassign_failed"
     assert handoff.calls == []
@@ -722,7 +760,8 @@ def test_zero_grace_disables_unassign(handoff: _Handoff):
     assert handoff.calls == [] and not handoff.claim.exists()
 
 
-def test_default_hooks_call_the_colab_api(handoff: _Handoff, monkeypatch):
+@pytest.fixture
+def colab_calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     calls: list[str] = []
     colab = types.ModuleType("google.colab")
     colab.drive = types.SimpleNamespace(flush_and_unmount=lambda timeout_ms: calls.append("flush"))
@@ -731,10 +770,14 @@ def test_default_hooks_call_the_colab_api(handoff: _Handoff, monkeypatch):
     google.colab = colab
     monkeypatch.setitem(sys.modules, "google", google)
     monkeypatch.setitem(sys.modules, "google.colab", colab)
+    return calls
+
+
+def test_default_hooks_call_the_colab_api(handoff: _Handoff, colab_calls: list[str]):
     result = dbx.wait_for_client_claim_or_unassign(
         handoff.box, handoff.out, marker_name="DRIVE_DONE", emit_fn=handoff.events.append
     )
-    assert (result, calls) == ("self_unassigned", ["flush", "unassign"])
+    assert (result, colab_calls) == ("self_unassigned", ["flush", "unassign"])
 
 
 # --- run_job_dir wiring ----------------------------------------------------------------------
@@ -765,8 +808,10 @@ def waited(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """Markers the CLI offered to release the VM for; DONE and the marker must already exist."""
     markers: list[str] = []
 
-    def _wait(box: dbx.DriveDropbox, output_dir: Path, *, marker_name: str, emit_fn: Any) -> str:
+    def _wait(box: dbx.DriveDropbox, output_dir: Path, *, marker_name: str, emit_fn: Any, skip_grace: bool) -> str:
         assert (output_dir / "DONE").is_file()
+        assert (output_dir / "EXIT_STATUS").is_file()
+        assert not skip_grace
         assert (box.directory / marker_name).is_file()
         assert _read_events(output_dir)[-1]["kind"] in {"finished", "failed"}
         assert not (output_dir / "HANDOFF_CLAIM").exists()
@@ -818,7 +863,7 @@ def test_every_stage_delivers_to_drive_then_finishes_then_waits(
 
     monkeypatch.setattr(kernels_cli, "sync_final_artifacts", _sync)
     (tmp_path / "job_out").mkdir()
-    for stale in ("HANDOFF_CLAIM", "CLIENT_ACK"):
+    for stale in ("HANDOFF_CLAIM", "CLIENT_CLAIM", "CLIENT_ACK", "CANCEL", "EXIT_STATUS"):
         (tmp_path / "job_out" / stale).write_text("left by an earlier job")
     code, events, _ = _run_cli(
         tmp_path,
@@ -835,6 +880,7 @@ def test_every_stage_delivers_to_drive_then_finishes_then_waits(
     )
     assert code == 0
     assert waited == ["DRIVE_DONE"]
+    assert not {"CLIENT_CLAIM", "CANCEL"} & {p.name for p in (tmp_path / "job_out").iterdir()}
     assert sorted(p.name for p in folder.iterdir()) == sorted(["DRIVE_DONE", filename, "manifest.json"])
     manifest = json.loads((folder / "manifest.json").read_text())
     done = json.loads((folder / "DRIVE_DONE").read_text())
@@ -998,3 +1044,243 @@ def test_train_job_end_to_end_with_holdout_and_checkpoints(
     last_progress = [e for e in events if e["kind"] == "progress"][-1]
     assert "evalPsnr" in last_progress["training"]
     assert "held-out" in last_progress["detail"]
+
+
+# --- Foreground-kernel runs, where a client can only upload and download files ----------------
+
+
+def _run_bootstrap(tmp_path: Path, submission: dict[str, Any], *args: str) -> tuple[int, dict[str, Any]]:
+    """Run the Colab entry point. Returns its exit code and what it left in `EXIT_STATUS`."""
+    job_dir, out_dir = tmp_path / "job_inputs", tmp_path / "job_out"
+    job_dir.mkdir(exist_ok=True)
+    (job_dir / "submission.json").write_text(json.dumps(submission))
+    code = 0
+    try:
+        colab_bootstrap.main(
+            ["--job-dir", str(job_dir), "--output-dir", str(out_dir), "--no-install", *args]
+        )
+    except SystemExit as exc:
+        code = exc.code
+    assert (out_dir / "DONE").is_file()
+    schema = _load_json(SCHEMA_PATH)
+    for event in _read_events(out_dir):
+        assert not _validate_def(schema, "KernelNDJSONEvent", event), event
+    status = json.loads((out_dir / "EXIT_STATUS").read_text())
+    assert status.pop("endedAt").endswith("Z")
+    assert status["exitCode"] == code
+    return code, status
+
+
+def test_artifact_events_carry_a_checksum_and_never_leave_the_output_folder(
+    tmp_path: Path, drive: Path, monkeypatch
+):
+    body = os.urandom(dbx.COPY_CHUNK_BYTES + 5)
+    secret = tmp_path / "secret.ply"
+    secret.write_bytes(b"secret")
+
+    def _train(sub: dict[str, Any], *, output_dir: Path, emit_fn: Any, **kwargs: Any) -> dict[str, Any]:
+        (output_dir / "final.ply").write_bytes(body)
+        (output_dir / "link.ply").symlink_to(secret)
+        (output_dir / "folder.ply").mkdir()
+        for name in ("final.ply", "link.ply", "folder.ply", "missing.ply", "../secret.ply"):
+            report = {"kind": "splat-ply", "label": name, "remotePath": f"{output_dir}/{name}"}
+            emit_fn({"kind": "artifact", "phase": "exporting", "remoteArtifact": report})
+        return {}
+
+    monkeypatch.setattr(kernels_cli, "run_train_job", _train)
+    code, events, _ = _run_cli(tmp_path, {"stage": "train", "driveDropbox": {"directory": str(drive / "j")}})
+    assert code == 0
+    [artifact] = [e["remoteArtifact"] for e in events if e["kind"] == "artifact"]
+    assert artifact["label"] == "final.ply"
+    assert artifact["sha256"] == hashlib.sha256(body).hexdigest()
+    assert artifact["byteCount"] == len(body)
+    assert len([e for e in events if e["kind"] == "warning" and "Skipped" in e["detail"]]) == 4
+    assert sorted(p.name for p in (drive / "j").iterdir()) == ["DRIVE_DONE", "final.ply", "manifest.json"]
+
+
+@pytest.mark.parametrize("reason", ["cancel", "wall limit"])
+def test_stopped_training_saves_its_checkpoint_and_reports_why(
+    harness: _Harness, tmp_path: Path, drive: Path, monkeypatch, colab_calls: list[str], reason: str
+):
+    model = tmp_path / "job_inputs" / "reconstruction" / "sparse" / "0"
+    model.mkdir(parents=True)
+    (model / "cameras.bin").write_bytes(b"cam")
+    harness.capture.rename(tmp_path / "job_inputs" / "capture")
+    monkeypatch.setitem(kernels_cli.run_train_job.__kwdefaults__, "ensure_cuda_arch_fn", lambda: None)
+    out_dir = tmp_path / "job_out"
+    original = dbx.CheckpointSync.save
+
+    def _save(self: Any, *args: Any) -> None:
+        original(self, *args)
+        if reason == "cancel":
+            (out_dir / "CANCEL").touch()
+
+    monkeypatch.setattr(dbx.CheckpointSync, "save", _save)
+    # An hour of grace would hang the wall-limit case if it were not skipped.
+    grace = 0 if reason == "cancel" else 3600
+    code, status = _run_bootstrap(
+        tmp_path,
+        {
+            "stage": "train",
+            "trainingConfig": {"iterations": 10_000_000},
+            "driveDropbox": {
+                "directory": str(drive / "job"),
+                "checkpointIntervalSteps": 4,
+                "selfUnassignGraceSeconds": grace,
+            },
+        },
+        *(() if reason == "cancel" else ("--max-wall-seconds", "0.2")),
+    )
+    last = _read_events(out_dir)[-1]
+    report = json.loads((drive / "job" / "failure.json").read_text())
+    assert report["checkpoint"]["step"] >= 4
+    assert (drive / "job" / "checkpoint_latest.ply").is_file()
+    assert report["error"] == last["detail"]
+    if reason == "cancel":
+        assert (code, status["outcome"], last["kind"]) == (130, "cancelled", "cancelled")
+        assert colab_calls == []
+    else:
+        assert (code, status["outcome"], last["kind"]) == (1, "failed", "failed")
+        assert last["detail"] == "Stopped at the 12-hour Google Colab safety limit."
+        assert colab_calls == ["flush", "unassign"]
+        assert (out_dir / "HANDOFF_CLAIM").read_text() == "worker"
+
+
+FAKE_PYCOLMAP = """
+import enum, os, pathlib, time
+class CameraMode(enum.Enum):
+    AUTO = SINGLE = PER_FOLDER = 1
+class Device(enum.Enum):
+    auto = cuda = 1
+class ImageReaderOptions:
+    def __init__(self, **kwargs): pass
+class Model:
+    points3D = images = cameras = {}
+    def num_reg_images(self): return 12
+    def num_points3D(self): return 0
+    def compute_mean_reprojection_error(self): return 0.5
+    def write_binary(self, folder): pathlib.Path(folder, "images.bin").write_text("12")
+    def write_text(self, folder): pass
+def extract_features(database_path, *args, **kwargs):
+    mode = os.environ["FAKE_COLMAP"]
+    if mode == "hang":
+        out = pathlib.Path(database_path).parent
+        (out / "pid").write_text(str(os.getpid()))
+        (out / "CANCEL").touch()
+        time.sleep(600)
+    if mode == "crash":
+        os._exit(3)
+    if mode == "error":
+        raise RuntimeError("no features password=hunter2")
+def match_sequential(*args, **kwargs): pass
+def incremental_mapping(*args, **kwargs): return {0: Model()}
+"""
+
+
+@pytest.mark.parametrize("mode", ["ok", "hang", "crash", "error"])
+def test_reconstruct_runs_in_a_process_that_can_be_stopped(tmp_path: Path, monkeypatch, capsys, mode: str):
+    modules = tmp_path / "modules"
+    modules.mkdir()
+    (modules / "pycolmap.py").write_text(FAKE_PYCOLMAP)
+    (modules / "numpy.py").write_text("")
+    monkeypatch.syspath_prepend(str(modules))
+    monkeypatch.setenv("FAKE_COLMAP", mode)
+    (tmp_path / "job_inputs" / "capture").mkdir(parents=True)
+    (tmp_path / "job_inputs" / "capture" / "a.jpg").write_bytes(b"img")
+    config = {"solver": "colmap", "matcher": "sequential"}
+    code, status = _run_bootstrap(tmp_path, {"stage": "reconstruct", "reconstructionConfig": config})
+    out_dir = tmp_path / "job_out"
+    events = _read_events(out_dir)
+    if mode == "ok":
+        assert (code, status["outcome"], events[-1]["kind"]) == (0, "succeeded", "finished")
+        [bundle] = [e["remoteArtifact"] for e in events if e["kind"] == "artifact"]
+        data = (out_dir / "reconstruction-bundle.tar").read_bytes()
+        assert bundle["sha256"] == hashlib.sha256(data).hexdigest()
+    elif mode == "hang":
+        assert (code, status["outcome"], events[-1]["kind"]) == (130, "cancelled", "cancelled")
+        with pytest.raises(ProcessLookupError):
+            os.kill(int((out_dir / "pid").read_text()), 0)
+    else:
+        assert (code, status["outcome"], events[-1]["kind"]) == (1, "failed", "failed")
+        expected = "exit code 3" if mode == "crash" else "no features password=[REDACTED]"
+        assert expected in events[-1]["detail"]
+        stderr = capsys.readouterr().err
+        assert "hunter2" not in stderr
+        assert mode == "crash" or "in extract_features" in stderr
+
+
+@pytest.mark.parametrize("stopped_in", ["render", "enhance", "distill"])
+def test_cancel_reaches_every_refine_phase(tmp_path: Path, monkeypatch, stopped_in: str):
+    phases: list[str] = []
+
+    def _phase(name: str, result: Any) -> Any:
+        def _run(*args: Any, **kwargs: Any) -> Any:
+            phases.append(name)
+            if name == stopped_in:
+                (tmp_path / "job_out" / "CANCEL").touch()
+                cancel_ev = kwargs.get("cancel_ev") or args[5]
+                assert cancel_ev.wait(10)
+            return result
+
+        return _run
+
+    class _Photo:
+        size = (8, 8)
+        __enter__ = lambda self: self
+        __exit__ = lambda self, *exc: None
+
+    pil = types.ModuleType("PIL")
+    pil.Image = types.SimpleNamespace(open=lambda path: _Photo())
+    monkeypatch.setitem(sys.modules, "PIL", pil)
+    monkeypatch.setitem(sys.modules, "pycolmap", types.ModuleType("pycolmap"))
+    row = types.SimpleNamespace
+    pose = row(
+        rotation=row(matrix=lambda: {(r, c): float(r == c) for r in range(3) for c in range(3)}),
+        translation=(0.0, 0.0, 0.0),
+    )
+    images = {i: row(name=f"{i}.jpg", camera_id=1, cam_from_world=pose) for i in range(9)}
+    params = {"means": types.SimpleNamespace(shape=(5, 3))}
+    summary = {"steps": 1, "realSteps": 1, "enhancedSteps": 0}
+    for name, fake in {
+        "load_ply_to_gsplat_params": lambda *a, **kw: (params, 0),
+        "locate_sparse_model": lambda path: path,
+        "undistort_colmap_to_pinhole": lambda *a, **kw: (row(images=images, cameras={1: None}), tmp_path),
+        "safe_image_path": lambda folder, name: folder / name,
+        "camera_intrinsics": lambda *a, **kw: (8.0, 8.0, 4.0, 4.0),
+        "clear_cuda_cache": lambda: None,
+        "reset_cuda_peak_memory_stats": lambda: None,
+        "get_cuda_vram_stats": lambda: {"peakAllocatedBytes": 0, "allocatedBytes": 0},
+        "cuda_eval_holdout": lambda *a, **kw: 20.0,
+        "cuda_phase_a_render": _phase("render", ([], [])),
+        "cuda_phase_b_enhance": _phase("enhance", []),
+        "cuda_phase_c_distill": _phase("distill", (params, summary)),
+        "build_fill_angles_trajectories": lambda *a, **kw: [[], [], []],
+        "save_gsplat_params_to_ply": lambda *a: pytest.fail("kept going"),
+    }.items():
+        monkeypatch.setattr(kernels_cli, name, fake)
+    monkeypatch.setitem(kernels_cli.run_refine_job.__kwdefaults__, "ensure_cuda_arch_fn", lambda: None)
+    (tmp_path / "job_inputs" / "splat").mkdir(parents=True)
+    (tmp_path / "job_inputs" / "splat" / "in.ply").write_bytes(b"ply")
+    code, status = _run_bootstrap(
+        tmp_path,
+        {
+            "stage": "refine",
+            "refineConfig": {"mode": "fill_angles", "model": "difix_ref"},
+            "files": [{"role": "splat", "relativePath": "in.ply"}],
+        },
+    )
+    assert (code, status["outcome"]) == (130, "cancelled"), _read_events(tmp_path / "job_out")[-1]
+    assert phases == ["render", "enhance", "distill"][: len(phases)] and phases[-1] == stopped_in
+
+
+@pytest.mark.parametrize("where", ["stage", "worker"])
+def test_an_interrupted_worker_still_leaves_an_exit_status(tmp_path: Path, monkeypatch, where: str):
+    target = (kernels_cli, "run_train_job") if where == "stage" else (colab_bootstrap, "run_job_dir")
+    monkeypatch.setattr(*target, lambda *a, **kw: _raise(KeyboardInterrupt()))
+    out_dir = tmp_path / "job_out"
+    (tmp_path / "submission.json").write_text('{"stage": "train"}')
+    with pytest.raises(KeyboardInterrupt):
+        colab_bootstrap.main(["--job-dir", str(tmp_path), "--output-dir", str(out_dir), "--no-install"])
+    status = json.loads((out_dir / "EXIT_STATUS").read_text())
+    assert (status["exitCode"], status["outcome"]) == (1, "crashed")
+    assert (out_dir / "DONE").exists() == (where == "stage")
