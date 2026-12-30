@@ -16,9 +16,23 @@ import tarfile
 import threading
 import time
 import traceback
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Collection, Sequence
 
+from .dropbox import (
+    DRIVE_DONE_NAME,
+    FAILURE_NAME,
+    HANDOFF_CLAIM_NAME,
+    LEGACY_CLIENT_ACK_NAME,
+    CheckpointSync,
+    DriveDropbox,
+    emit_dropbox_warning,
+    parse_dropbox,
+    sync_failure_report,
+    sync_final_artifacts,
+    wait_for_client_claim_or_unassign,
+)
 from .events import EventWriter, query_nvidia_gpu, redact_secrets
 from .reconstruct import (
     camera_intrinsics,
@@ -372,6 +386,7 @@ def run_train_job(
     ensure_cuda_arch_fn: Callable[[], None] = ensure_cuda_arch_env,
     final_ply_prefix: str = "gsplat",
     finished_detail_suffix: str = "on GPU",
+    checkpoints: CheckpointSync | None = None,
 ) -> dict[str, Any]:
     """Execute unified gsplat MCMC training and emit NDJSON progress + preview/final artifacts."""
     if ensure_packages_fn is not None:
@@ -387,10 +402,13 @@ def run_train_job(
     render_interval = max(100, int(cfg.get("previewRenderIntervalSteps", 500)))
     max_res = int(cfg.get("maxResolution", 0) or 0)
     render_mode = str(cfg.get("renderMode") or "default").lower()
+    eval_split_every = max(0, int(cfg.get("evalSplitEvery") or 0))
 
     sparse_dir = locate_sparse_model(inputs_dir / "reconstruction")
 
     def _on_progress(info: dict[str, Any]) -> None:
+        eval_psnr = info.get("evalPsnr")
+        held_out = f" · held-out {eval_psnr} dB" if eval_psnr is not None else ""
         emit_fn(
             {
                 "kind": "progress",
@@ -398,7 +416,7 @@ def run_train_job(
                 "subphase": "gsplat",
                 "detail": (
                     f"Step {info['currentStep']} / {info['totalSteps']} "
-                    f"· loss {info['loss']:.4f} · PSNR {info['psnr']} dB"
+                    f"· loss {info['loss']:.4f} · PSNR {info['psnr']} dB{held_out}"
                 ),
                 "current": info["currentStep"],
                 "total": info["totalSteps"],
@@ -412,6 +430,7 @@ def run_train_job(
                     "elapsedSeconds": info["elapsedSeconds"],
                     "loss": info["loss"],
                     "psnr": info["psnr"],
+                    **({"evalPsnr": eval_psnr} if eval_psnr is not None else {}),
                 },
                 "gpu": query_gpu_fn(),
             }
@@ -469,6 +488,10 @@ def run_train_job(
         on_progress=_on_progress,
         on_preview_render=_on_preview_render,
         on_preview_splat=_on_preview_splat,
+        eval_split_every=eval_split_every,
+        checkpoint_interval=checkpoints.dropbox.checkpoint_interval_steps if checkpoints else 0,
+        on_checkpoint=checkpoints.save if checkpoints else None,
+        on_warning=lambda detail: emit_fn({"kind": "warning", "phase": "training", "detail": detail}),
     )
     final_ply: Path = outcome["finalPly"]
     emit_fn(
@@ -1014,6 +1037,36 @@ def run_refine_job(
     }
 
 
+def _load_dropbox(
+    submission: dict[str, Any], job_dir: Path, *, emit_fn: Callable[[dict[str, Any]], Any]
+) -> DriveDropbox | None:
+    """Read `driveDropbox` from the submission, or from `kernel-job-input.json` beside it."""
+    raw = submission.get("driveDropbox")
+    try:
+        kernel_input = job_dir / "kernel-job-input.json"
+        if raw is None and kernel_input.is_file():
+            raw = json.loads(kernel_input.read_text(encoding="utf-8")).get("driveDropbox")
+        dropbox = parse_dropbox(raw)
+        attempt_id = submission.get("attemptId")
+        if dropbox is not None and dropbox.attempt_id is None and isinstance(attempt_id, str):
+            dropbox = replace(dropbox, attempt_id=attempt_id)
+        return dropbox
+    except Exception as exc:
+        emit_dropbox_warning(emit_fn, f"Google Drive drop-box is off: {exc}", phase="loading")
+        return None
+
+
+def _scalar_metrics(outcome: Any) -> dict[str, Any]:
+    """Keep the plain numbers from a stage result for the drop-box manifest."""
+    if not isinstance(outcome, dict):
+        return {}
+    return {
+        key: value
+        for key, value in outcome.items()
+        if isinstance(value, (int, float)) and not isinstance(value, bool)
+    }
+
+
 def run_job_dir(
     *,
     job_dir: Path,
@@ -1034,38 +1087,98 @@ def run_job_dir(
     )
 
     exit_code = 0
+    stage: str | None = None
+    job_id = ""
+    dropbox: DriveDropbox | None = None
+    checkpoints: CheckpointSync | None = None
+    drive_marker: str | None = None
+    final_artifacts: dict[Path, str] = {}
+    latest_preview: Path | None = None
+    terminal_event: dict[str, Any] | None = None
+
+    def _emit(event: dict[str, Any]) -> dict[str, Any]:
+        nonlocal latest_preview, terminal_event
+        # A client may stop the VM as soon as it reads `finished`, so hold it until Drive is done.
+        if event.get("kind") == "finished":
+            terminal_event = event
+            return event
+        artifact = event.get("remoteArtifact")
+        if isinstance(artifact, dict):
+            path, kind = Path(artifact["remotePath"]), str(artifact["kind"])
+            if event.get("phase") == "exporting":
+                final_artifacts[path] = kind
+            elif kind == "preview-splat":
+                latest_preview = path
+        return writer.emit(event)
+
+    def _deliver_failure(detail: str, traceback_text: str) -> str | None:
+        """Save a failed job's remains. Returns the marker only if the VM holds nothing unique."""
+        assert dropbox is not None and checkpoints is not None
+        checkpoints.retry_unsaved()
+        artifacts = [(kind, path) for path, kind in final_artifacts.items()]
+        if latest_preview is not None and latest_preview.is_file():
+            artifacts.append(("preview-splat", latest_preview))
+        reported = sync_failure_report(
+            dropbox,
+            artifacts,
+            job_id=job_id,
+            stage=str(stage),
+            error=detail,
+            traceback_text=traceback_text,
+            checkpoint=checkpoints.saved,
+            emit_fn=writer.emit,
+        )
+        # Other stages leave reusable work, such as a feature database, that is not copied.
+        if not reported or stage != "train" or checkpoints.has_unsaved:
+            return None
+        saved = {path.name for _, path in artifacts}
+        leftovers = [
+            path.name
+            for path in output_dir.glob("*.ply")
+            if path.name not in saved and not path.name.startswith("preview_step_")
+        ]
+        return None if leftovers else FAILURE_NAME
+
     try:
+        # A claim left by an earlier job in this folder must not decide this one.
+        for stale in (HANDOFF_CLAIM_NAME, LEGACY_CLIENT_ACK_NAME):
+            (output_dir / stale).unlink(missing_ok=True)
         sub_path = job_dir / "submission.json"
         if not sub_path.is_file():
             raise FileNotFoundError(f"Missing submission.json in job directory: {job_dir}")
         submission = json.loads(sub_path.read_text(encoding="utf-8"))
         stage = submission.get("stage")
+        dropbox = _load_dropbox(submission, job_dir, emit_fn=writer.emit)
+        if dropbox is not None:
+            checkpoints = CheckpointSync(dropbox, writer.emit)
+            job_id = str(submission.get("jobId") or dropbox.directory.name)
         inputs_dir = resolve_inputs_root(job_dir)
 
         if stage == "reconstruct":
-            run_reconstruct_job(
+            outcome = run_reconstruct_job(
                 submission,
                 inputs_dir=inputs_dir,
                 output_dir=output_dir,
-                emit_fn=writer.emit,
+                emit_fn=_emit,
                 ensure_packages_fn=ensure_fn,
             )
         elif stage == "train":
-            run_train_job(
+            outcome = run_train_job(
                 submission,
                 inputs_dir=inputs_dir,
                 output_dir=output_dir,
-                emit_fn=writer.emit,
+                emit_fn=_emit,
                 ensure_packages_fn=ensure_fn,
                 final_ply_prefix=train_ply_prefix,
                 finished_detail_suffix=f"on {runtime_label} GPU",
+                checkpoints=checkpoints,
             )
         elif stage == "refine":
-            run_refine_job(
+            outcome = run_refine_job(
                 submission,
                 inputs_dir=inputs_dir,
                 output_dir=output_dir,
-                emit_fn=writer.emit,
+                emit_fn=_emit,
                 ensure_packages_fn=ensure_fn,
                 supported_models=supported_refine_models,
                 runtime_label=runtime_label,
@@ -1073,17 +1186,37 @@ def run_job_dir(
             )
         else:
             raise ValueError(f"Unsupported job stage: {stage!r}")
+
+        if dropbox is not None:
+            synced = sync_final_artifacts(
+                dropbox,
+                [(kind, path) for path, kind in final_artifacts.items()],
+                job_id=job_id,
+                stage=stage,
+                metrics=_scalar_metrics(outcome),
+                emit_fn=writer.emit,
+            )
+            drive_marker = DRIVE_DONE_NAME if synced else None
     except Exception as exc:
         safe_detail = redact_secrets(str(exc))
         safe_tb = redact_secrets(traceback.format_exc())
-        writer.emit({"kind": "failed", "phase": "failed", "detail": safe_detail})
+        terminal_event = {"kind": "failed", "phase": "failed", "detail": safe_detail}
         sys.stderr.write(safe_tb)
         sys.stderr.flush()
         exit_code = 1
+        if dropbox is not None:
+            drive_marker = _deliver_failure(safe_detail, safe_tb)
     finally:
+        if terminal_event is not None:
+            writer.emit(terminal_event)
         if done_file is not None:
             done_file.parent.mkdir(parents=True, exist_ok=True)
             done_file.write_text("1", encoding="utf-8")
+    # Never release a VM that still holds the only copy of something.
+    if dropbox is not None and drive_marker is not None:
+        wait_for_client_claim_or_unassign(
+            dropbox, output_dir, marker_name=drive_marker, emit_fn=writer.emit
+        )
     return exit_code
 
 

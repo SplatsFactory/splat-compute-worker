@@ -808,5 +808,45 @@
         }
       ]
     }
+  },
+  {
+    "name": "negative_eval_split_every",
+    "expectedErrorCode": "invalidSubmission",
+    "payload": {
+      "stage": "train",
+      "attemptId": "attempt-invalid-26",
+      "sourceCaptureId": "capture-invalid-26",
+      "trainingConfig": {
+        "evalSplitEvery": -1
+      },
+      "files": [
+        {
+          "role": "capture",
+          "relativePath": "selected_00001.jpg",
+          "byteCount": 1024,
+          "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+        }
+      ]
+    }
+  },
+  {
+    "name": "drive_dropbox_directory_traversal",
+    "expectedErrorCode": "invalidSubmission",
+    "payload": {
+      "stage": "train",
+      "attemptId": "attempt-invalid-27",
+      "sourceCaptureId": "capture-invalid-27",
+      "driveDropbox": {
+        "directory": "/content/drive/MyDrive/../../etc"
+      },
+      "files": [
+        {
+          "role": "capture",
+          "relativePath": "selected_00001.jpg",
+          "byteCount": 1024,
+          "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+        }
+      ]
+    }
   }
 ]

@@ -7,6 +7,13 @@
   "workDir": "/var/lib/splat-worker/jobs/job-train-gsplat-0001/work",
   "cancelFlagPath": "/var/lib/splat-worker/jobs/job-train-gsplat-0001/CANCEL",
   "gpuDevice": "cuda:0",
+  "driveDropbox": {
+    "directory": "/content/drive/MyDrive/Splats Factory/Jobs/job-train-gsplat-0001",
+    "checkpointIntervalSteps": 5000,
+    "selfUnassignGraceSeconds": 600,
+    "sceneName": "Courtyard",
+    "attemptID": "attempt-train-01"
+  },
   "submission": {
     "jobId": "job-train-gsplat-0001",
     "stage": "train",
@@ -24,6 +31,7 @@
       "previewIntervalSteps": 1000,
       "previewMaxSplats": 100000,
       "previewRenderIntervalSteps": 500,
+      "evalSplitEvery": 8,
       "scenePrep": null
     },
     "files": [

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import hashlib
 import io
 import json
@@ -691,6 +692,12 @@ def _install_mcmc_training_mocks(
     fake_torch = types.ModuleType("torch")
     fake_torch.float32 = "float32"
     fake_torch.uint8 = "uint8"
+    fake_torch.cuda = types.SimpleNamespace(
+        OutOfMemoryError=type("OutOfMemoryError", (RuntimeError,), {}),
+        empty_cache=lambda: None,
+    )
+    fake_torch.no_grad = contextlib.nullcontext
+    fake_torch.isfinite = lambda t: math.isfinite(float(t))
     fake_torch.tensor = lambda data, dtype=None, device="cpu": _ScalarTensor(1.0, (1, 4), data)
     fake_torch.from_numpy = _from_numpy
     fake_torch.eye = lambda n, dtype=None, device="cpu": _ScalarTensor(1.0, (n, n))
@@ -927,11 +934,11 @@ def test_run_gsplat_training_mcmc_lr_decay_reg_shuffle_packed_and_mip(tmp_path: 
     assert epoch0 != names
     assert epoch0 != epoch1
 
-    # 4. packed=True and rasterize_mode="antialiased" for render_mode="mip", and means_scheduler steps right after means opt.
+    # 4. packed=True and rasterize_mode="antialiased" for render_mode="mip", and means_scheduler steps after every optimizer.
     assert all(rc["packed"] is True for rc in trace["raster_calls"])
     assert all(rc["rasterize_mode"] == "antialiased" for rc in trace["raster_calls"])
-    # Each iteration steps 6 optimizers ("means" first, followed immediately by "sched", then 5 other opts).
-    assert trace["step_order"][:7] == ["opt", "sched", "opt", "opt", "opt", "opt", "opt"]
+    # The scheduler must not advance unless all 6 optimizers stepped.
+    assert trace["step_order"][:7] == ["opt"] * 6 + ["sched"]
 
     # 5. Default render_mode uses rasterize_mode="classic" with packed=True.
     trace_default = _install_mcmc_training_mocks(monkeypatch, frame_names=names)

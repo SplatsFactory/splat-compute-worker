@@ -827,3 +827,37 @@ fn test_contract_golden_fixtures_conformance() {
         );
     }
 }
+
+#[test]
+fn test_eval_split_every_is_optional_and_drive_dropbox_is_rejected() {
+    let submission = |training: Value| {
+        json!({
+            "stage": "train",
+            "attemptId": "a1",
+            "sourceCaptureId": "c1",
+            "trainingConfig": training,
+            "files": [{
+                "role": "capture",
+                "relativePath": "a.jpg",
+                "byteCount": 1,
+                "sha256": "1".repeat(64),
+            }],
+        })
+    };
+    let validate = |raw: &Value| validate_job_submission(raw, None, DEFAULT_MAX_SPLAT_FILE_BYTES, false);
+
+    let held_out = validate(&submission(json!({"evalSplitEvery": 8}))).unwrap();
+    assert_eq!(held_out.training_config.eval_split_every, Some(8));
+    let wire = serde_json::to_value(&held_out).unwrap();
+    assert_eq!(wire["trainingConfig"]["evalSplitEvery"], json!(8));
+
+    let legacy = serde_json::to_value(validate(&submission(json!({}))).unwrap()).unwrap();
+    assert!(legacy["trainingConfig"].get("evalSplitEvery").is_none());
+
+    assert!(validate(&submission(json!({"evalSplitEvery": -1}))).is_err());
+
+    let mut with_dropbox = submission(json!({}));
+    with_dropbox["driveDropbox"] = json!({"directory": "/content/drive/MyDrive/Jobs/j1"});
+    let err = validate(&with_dropbox).unwrap_err();
+    assert!(err.to_string().contains("driveDropbox"), "{err}");
+}

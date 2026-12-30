@@ -39,6 +39,26 @@ Consumers validate payloads in two layers:
 - For artifacts, kernels emit `kernelArtifact` (relative path under `outputDir`); the host hashes (`sha256`), sizes (`byteCount`), registers an `ArtifactMetadata` record, assigns a monotonic `sequence`, and emits a standard HTTP v1 `JobEvent` over SSE.
 - Stateless Colab `.pyz` kernels emit `remoteArtifact` (`remotePath`) using the same schema.
 
+### Google Drive drop-box (`driveDropbox`, Colab payload only)
+
+The payload reads `driveDropbox` from `submission.json` (or `kernel-job-input.json` beside it). `splat-worker` rejects it over HTTP, because it names an absolute path to write and can shut the machine down.
+
+- `directory` must be inside a live Google Drive mount (`fuse.drive*` in `/proc/mounts`) and must not go through a symbolic link.
+- Every `checkpointIntervalSteps`: `checkpoint_latest.ply`, then `checkpoint_latest.json` (its `sha256` tells you whether the two match).
+- After success: each final artifact, then `manifest.json`, then `DRIVE_DONE`. After failure: whatever was left to save, then `failure.json` (`error`, `traceback`, `checkpoint`, `artifacts`). Read nothing else until one of those two markers exists. Files are replaced atomically, and each run removes the other marker.
+- Only then does the payload emit the terminal `finished` or `failed` event and write `DONE`, so a client that reacts to either cannot cut the Drive copy short.
+- Drive errors are `warning` events and never fail the job.
+
+#### Who releases the VM (`HANDOFF_CLAIM`)
+
+If `selfUnassignGraceSeconds > 0`, the client and the payload race to create `HANDOFF_CLAIM` in the output directory with `O_CREAT | O_EXCL`. Exactly one can win:
+
+- **Client:** after the terminal event, create it with the text `client` before downloading. If it already exists, download nothing from the VM and recover from Drive. The file may be empty for a moment, so go by whether the create succeeded, not by its text.
+- **Payload:** after the grace period, create it with the text `worker`, flush Drive and unassign the VM. If the client got there first, exit and leave the VM to the client.
+- If the flush fails, the payload removes its claim and leaves the VM running, so a client can still claim it.
+
+The VM is also left running when it may hold the only copy of something: the Drive sync failed, or a `reconstruct` or `refine` job failed. A failed `train` job does release the VM once `failure.json` and its newest checkpoint are on Drive.
+
 ## Consumer Conformance Checks
 
 - **Python (`pytest`)**: `uv run --extra dev pytest tests/test_contract_conformance.py`

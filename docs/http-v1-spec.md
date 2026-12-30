@@ -247,7 +247,8 @@ Event payload fields:
 - `stage`: `reconstruct` | `train` | `refine`
 - `phase`: `queued` | `uploading` | `reconstructing` | `training` | `refining` | `exporting` | `completed` | `failed` | `cancelled`
 - `subphase`, `detail`, `current`, `total`
-- `training`: optional `{ backendName, deviceName, currentStep, totalSteps, activeSplatCount, maxSplatCount, stepsPerSecond, elapsedSeconds, loss, psnr }`
+- `training`: optional `{ backendName, deviceName, currentStep, totalSteps, activeSplatCount, maxSplatCount, stepsPerSecond, elapsedSeconds, loss, psnr, evalPsnr }`
+  - `evalPsnr`: mean PSNR on held-out frames, present once measured when `trainingConfig.evalSplitEvery > 0`. Every Nth name-sorted frame is kept out of training; ignored when fewer than 4 training frames would remain.
 - `reconstruction`: optional `{ solver, stageName, currentBlock, totalBlocks, secondsPerBlock, registeredImages, totalImages, sparsePointCount, meanReprojectionError, cameraGroups }`
   - `cameraGroups`: optional list of `{ group, totalImages, registeredImages, cameraModel }` breakdown per top-level folder prefix. Emitted on completion (and copied to `result.cameraGroups`) so selecting the largest sparse component never silently hides an unregistered lens; any group with `totalImages > 0` and `registeredImages == 0` also emits a `warning` event.
 - `eval`: optional `{ mode, model, baselineHoldoutPsnr, refinedHoldoutPsnr, psnrDeltaDb, meanVoidFraction }`
@@ -256,7 +257,7 @@ Event payload fields:
 - `result`: optional terminal summary `{ status, message, artifacts }`
 
 Artifact kinds:
-- `preview-splat`: compact SH0 preview `.ply` (~2–6 MB) emitted periodically during training
+- `preview-splat`: compact SH0 preview `.ply` (~2–6 MB) emitted periodically during training. The CUDA kernel keeps only the 2 newest on disk, so older preview downloads return 404
 - `preview-render`: JPEG render of a solved camera view during training
 - `sparse-snapshot`: intermediate COLMAP/GLOMAP sparse preview JSON/PLY during reconstruction
 - `reconstruction-bundle`: final sparse reconstruction bundle (`cameras`, `images`, `points3D`)
