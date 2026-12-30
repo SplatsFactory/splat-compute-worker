@@ -36,12 +36,16 @@ from .dropbox import (
 from .events import EventWriter, query_nvidia_gpu, redact_secrets
 from .reconstruct import (
     camera_intrinsics,
+    cluster_stats,
+    clusters_to_keep,
     compute_camera_group_stats,
     extract_features_grouped,
     list_capture_images,
     locate_sparse_model,
+    require_solver,
     resolve_match_pairs_file,
     run_custom_pairs_matching,
+    run_mapping,
     run_two_stage_exhaustive_matching,
     safe_image_path,
     undistort_colmap_to_pinhole,
@@ -188,6 +192,7 @@ def run_reconstruct_job(
     output_dir.mkdir(parents=True, exist_ok=True)
     cfg = submission["reconstructionConfig"]
     solver = str(cfg.get("solver", "glomap")).lower()
+    require_solver(pycolmap, solver)
     matcher = str(cfg.get("matcher", "exhaustive")).lower()
     images_dir = inputs_dir / "capture"
     db_path = output_dir / "database.db"
@@ -289,18 +294,29 @@ def run_reconstruct_job(
             "gpu": query_gpu_fn(),
         }
     )
-    if solver == "glomap" and hasattr(pycolmap, "global_mapping"):
-        maps = pycolmap.global_mapping(str(db_path), str(images_dir), str(sparse_root))
-    else:
-        maps = pycolmap.incremental_mapping(str(db_path), str(images_dir), str(sparse_root))
+    maps = run_mapping(
+        pycolmap,
+        db_path,
+        images_dir,
+        sparse_root,
+        solver,
+        on_warning=lambda detail: emit_fn(
+            {"kind": "warning", "phase": "reconstructing", "subphase": f"map:{solver}", "detail": detail}
+        ),
+    )
     if not maps:
         raise RuntimeError("No sparse model reconstructed")
 
-    best_id, best = max(maps.items(), key=lambda kv: kv[1].num_reg_images())
-    best_dir = output_dir / "sparse_best"
-    best_dir.mkdir(exist_ok=True)
-    best.write_binary(str(best_dir))
-    best.write_text(str(best_dir))
+    kept = clusters_to_keep(maps)
+    best = kept[0]
+    clusters = [cluster_stats(index, model) for index, model in enumerate(kept)]
+    # Renumbered largest first, so `sparse/0` is always the one to use when only one is wanted.
+    kept_dir = output_dir / "sparse_kept"
+    for index, model in enumerate(kept):
+        cluster_dir = kept_dir / str(index)
+        cluster_dir.mkdir(parents=True, exist_ok=True)
+        model.write_binary(str(cluster_dir))
+        model.write_text(str(cluster_dir))
 
     if best.num_points3D() > 0:
         pts = np.array([[*p.xyz, *p.color] for p in best.points3D.values()], dtype=np.float32)
@@ -322,7 +338,7 @@ def run_reconstruct_job(
 
     bundle = output_dir / "reconstruction-bundle.tar"
     with tarfile.open(bundle, "w") as tar:
-        tar.add(best_dir, arcname=f"sparse/{best_id}")
+        tar.add(kept_dir, arcname="sparse")
 
     emit_fn(
         {
@@ -359,15 +375,18 @@ def run_reconstruct_job(
         "registeredImages": int(best.num_reg_images()),
         "totalImages": total_images,
         "sparsePointCount": int(best.num_points3D()),
+        "meanReprojectionError": clusters[0]["meanReprojectionError"],
+        "clusters": clusters,
         "cameraGroups": camera_groups,
     }
+    sizes = " + ".join(str(cluster["registeredImages"]) for cluster in clusters)
     emit_fn(
         {
             "kind": "finished",
             "phase": "completed",
             "detail": (
-                f"{solver.upper()} registered {best.num_reg_images()} images "
-                f"({best.num_points3D()} pts) in {round(time.monotonic() - t0, 1)}s"
+                f"{solver.upper()} registered {sizes} of {total_images} images in {len(clusters)} "
+                f"cluster{'' if len(clusters) == 1 else 's'} in {round(time.monotonic() - t0, 1)}s"
             ),
             "reconstruction": recon_summary,
         }

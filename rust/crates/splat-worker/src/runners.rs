@@ -2223,65 +2223,59 @@ impl NativeCliRunner {
         )
         .await?;
 
-        // 3. Mapping via `glomap mapper` (preferred when configured & available) or `colmap mapper`.
-        let use_glomap =
-            cfg.solver.eq_ignore_ascii_case("glomap") && find_binary_in_path(&config.glomap_bin).is_some();
-        let map_cmd = if use_glomap {
-            let mut c = Command::new(&config.glomap_bin);
-            c.arg("mapper")
-                .arg("--database_path")
-                .arg(&db_path)
-                .arg("--image_path")
-                .arg(&images_dir)
-                .arg("--output_path")
-                .arg(&sparse_root);
-            c
-        } else {
-            let mut c = Command::new(&config.colmap_bin);
-            c.arg("mapper")
-                .arg("--database_path")
-                .arg(&db_path)
-                .arg("--image_path")
-                .arg(&images_dir)
-                .arg("--output_path")
-                .arg(&sparse_root);
-            c
+        // 3. Mapping with the requested solver. COLMAP 4 includes GLOMAP as `global_mapper`, which
+        // needs focal lengths, so its view graph is calibrated first. A COLMAP without it fails the
+        // job: a different solver is never used in its place.
+        let map_step = |label: &'static str, binary: &str, subcommand: &str, maps: bool| {
+            let mut command = Command::new(binary);
+            command.arg(subcommand).arg("--database_path").arg(&db_path);
+            if maps {
+                command.arg("--image_path").arg(&images_dir);
+                command.arg("--output_path").arg(&sparse_root);
+            }
+            (label, command)
         };
-        let mapper_label = if use_glomap { "glomap:mapper" } else { "colmap:mapper" };
-        let _ = store.append_event(
-            &job_id,
-            json!({
-                "kind": "progress",
-                "phase": "reconstructing",
-                "subphase": mapper_label,
-                "detail": format!("Running native {mapper_label}"),
-                "current": 2,
-                "total": 3,
-            }),
-        );
-        Self::run_supervised_step(
-            &store,
-            &job_id,
-            "reconstructing",
-            mapper_label,
-            map_cmd,
-            &cancel,
-        )
-        .await?;
-
-        // Package sparse/0 into reconstruction-bundle.tar.
-        let model_dir = if sparse_root.join("0").is_dir() {
-            sparse_root.join("0")
+        let map_steps = if !cfg.solver.eq_ignore_ascii_case("glomap") {
+            vec![map_step("colmap:mapper", &config.colmap_bin, "mapper", true)]
+        } else if find_binary_in_path(&config.glomap_bin).is_some() {
+            vec![map_step("glomap:mapper", &config.glomap_bin, "mapper", true)]
         } else {
-            sparse_root.clone()
+            vec![
+                map_step("colmap:view_graph_calibrator", &config.colmap_bin, "view_graph_calibrator", false),
+                map_step("colmap:global_mapper", &config.colmap_bin, "global_mapper", true),
+            ]
+        };
+        let mut mapper_label = "";
+        for (label, command) in map_steps {
+            mapper_label = label;
+            let _ = store.append_event(
+                &job_id,
+                json!({
+                    "kind": "progress",
+                    "phase": "reconstructing",
+                    "subphase": label,
+                    "detail": format!("Running native {label}"),
+                    "current": 2,
+                    "total": 3,
+                }),
+            );
+            Self::run_supervised_step(&store, &job_id, "reconstructing", label, command, &cancel).await?;
+        }
+
+        // Package every cluster worth keeping, renumbered largest first.
+        let clusters = clusters_to_keep(&sparse_root).map_err(|e| e.to_string())?;
+        let Some((model_dir, _)) = clusters.first().cloned() else {
+            return Err("No sparse model reconstructed".to_string());
         };
         let bundle_tar = art_dir.join("reconstruction-bundle.tar");
         {
             let tar_file = File::create(&bundle_tar).map_err(|e| e.to_string())?;
             let mut builder = tar::Builder::new(tar_file);
-            builder
-                .append_dir_all("sparse/0", &model_dir)
-                .map_err(|e| e.to_string())?;
+            for (index, (dir, _)) in clusters.iter().enumerate() {
+                builder
+                    .append_dir_all(format!("sparse/{index}"), dir)
+                    .map_err(|e| e.to_string())?;
+            }
             builder.finish().map_err(|e| e.to_string())?;
         }
         let bundle_art = store
@@ -2328,7 +2322,8 @@ impl NativeCliRunner {
             }
         }
 
-        let message = format!("Native {mapper_label} completed");
+        let sizes: Vec<String> = clusters.iter().map(|(_, count)| count.to_string()).collect();
+        let message = format!("Native {mapper_label} registered {} images", sizes.join(" + "));
         let result = json!({
             "status": "succeeded",
             "message": message,
@@ -2451,6 +2446,29 @@ impl NativeCliRunner {
         );
         Ok(())
     }
+}
+
+/// Factory hides smaller clusters whenever one of at least this size exists.
+const MIN_CLUSTER_IMAGES: u64 = 10;
+
+/// Sparse models under `sparse_root` with their photo counts, largest first. Leaves out clusters
+/// under `MIN_CLUSTER_IMAGES` when a bigger one exists.
+fn clusters_to_keep(sparse_root: &Path) -> io::Result<Vec<(PathBuf, u64)>> {
+    let mut clusters = Vec::new();
+    for entry in fs::read_dir(sparse_root)? {
+        let dir = entry?.path();
+        // `images.bin` starts with its photo count.
+        if let Ok(mut file) = File::open(dir.join("images.bin")) {
+            let mut count = [0u8; 8];
+            file.read_exact(&mut count)?;
+            clusters.push((dir, u64::from_le_bytes(count)));
+        }
+    }
+    clusters.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    if clusters.first().is_some_and(|(_, count)| *count >= MIN_CLUSTER_IMAGES) {
+        clusters.retain(|(_, count)| *count >= MIN_CLUSTER_IMAGES);
+    }
+    Ok(clusters)
 }
 
 type ColoredPoint = (f32, f32, f32, u8, u8, u8);

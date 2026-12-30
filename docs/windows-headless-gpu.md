@@ -8,7 +8,7 @@ Run native `splat-worker.exe` on a Windows 10/11 NVIDIA PC so **Splats Factory**
 - Current NVIDIA Game Ready or Studio driver (`nvml.dll` and `nvidia-smi.exe` available)
 - One execution backend:
   - **Python CUDA kernels (`--runner cuda`, recommended):** `uv` + Python 3.11–3.13 CUDA environment running `splat-gpu-kernels`
-  - **Native CLI binaries (`--runner native-cli`, zero Python):** native Windows builds of `colmap.exe`, `glomap.exe`, and `brush.exe`
+  - **Native CLI binaries (`--runner native-cli`, zero Python):** native Windows builds of `colmap.exe` and `brush.exe`. COLMAP 4 includes GLOMAP; a separate `glomap.exe` is used instead when present
 
 ---
 

@@ -1351,22 +1351,16 @@ async fn test_native_cli_runner_reconstruct_pipeline() {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().join("native-cli-data");
     let fake_colmap = tmp.path().join("fake_colmap.sh");
-    let fake_glomap = tmp.path().join("fake_glomap.sh");
+    let calls = tmp.path().join("calls.txt");
 
+    // Three clusters of 3, 40 and 12 photos. The smallest is under the limit.
     fs::write(
         &fake_colmap,
-        r#"#!/bin/sh
+        format!(
+            r##"#!/bin/sh
 set -eu
-echo "colmap invoked: $*"
-"#,
-    )
-    .unwrap();
-    fs::set_permissions(&fake_colmap, fs::Permissions::from_mode(0o755)).unwrap();
-
-    fs::write(
-        &fake_glomap,
-        r##"#!/bin/sh
-set -eu
+echo "$1" >> "{calls}"
+[ "$1" = global_mapper ] || exit 0
 OUT=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -1374,22 +1368,24 @@ while [ $# -gt 0 ]; do
     *) shift;;
   esac
 done
-mkdir -p "$OUT/0"
-printf "# Camera list\n1 SIMPLE_RADIAL 1920 1080 1800 960 540 0\n" > "$OUT/0/cameras.txt"
-printf "# Image list\n1 1 0 0 0 0 0 0 1 a.jpg\n\n" > "$OUT/0/images.txt"
-printf "# 3D points\n1 0.0 0.0 0.0 255 128 64 0.5 1 0\n2 1.0 2.0 3.0 10 20 30 0.4 1 0\n" > "$OUT/0/points3D.txt"
-echo "glomap finished"
+mkdir -p "$OUT/0" "$OUT/1" "$OUT/2"
+printf '\003\000\000\000\000\000\000\000' > "$OUT/0/images.bin"
+printf '\050\000\000\000\000\000\000\000' > "$OUT/1/images.bin"
+printf '\014\000\000\000\000\000\000\000' > "$OUT/2/images.bin"
+printf "# 3D points\n1 0.0 0.0 0.0 255 128 64 0.5 1 0\n" > "$OUT/1/points3D.txt"
 "##,
+            calls = calls.display()
+        ),
     )
     .unwrap();
-    fs::set_permissions(&fake_glomap, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&fake_colmap, fs::Permissions::from_mode(0o755)).unwrap();
 
     let store = Arc::new(JobStore::open_default(&data_dir).unwrap());
     let runner: Arc<dyn JobRunner> = Arc::new(NativeCliRunner::new(
         store.clone(),
         NativeCliConfig {
             colmap_bin: fake_colmap.to_string_lossy().into_owned(),
-            glomap_bin: fake_glomap.to_string_lossy().into_owned(),
+            glomap_bin: tmp.path().join("no-glomap").to_string_lossy().into_owned(),
             brush_bin: "brush".to_string(),
         },
         1,
@@ -1485,6 +1481,23 @@ echo "glomap finished"
     let art_kinds: Vec<&str> = arts.iter().map(|a| a["kind"].as_str().unwrap()).collect();
     assert!(art_kinds.contains(&"reconstruction-bundle"));
     assert!(art_kinds.contains(&"sparse-snapshot"));
+
+    // GLOMAP comes from COLMAP's own global mapper, never the incremental one.
+    let calls = fs::read_to_string(&calls).unwrap();
+    assert!(calls.ends_with("view_graph_calibrator\nglobal_mapper\n"), "{calls}");
+    let detail = events.last().unwrap()["detail"].as_str().unwrap();
+    assert_eq!(detail, "Native colmap:global_mapper registered 40 + 12 images");
+
+    let bundle = store.artifacts_dir("job-native-1").unwrap().join("reconstruction-bundle.tar");
+    let mut archive = tar::Archive::new(fs::File::open(bundle).unwrap());
+    let mut names: Vec<String> = archive
+        .entries()
+        .unwrap()
+        .map(|entry| entry.unwrap().path().unwrap().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with("images.bin"))
+        .collect();
+    names.sort();
+    assert_eq!(names, ["sparse/0/images.bin", "sparse/1/images.bin"]);
 
     srv.stop().await;
 }

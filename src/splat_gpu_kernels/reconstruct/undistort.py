@@ -58,11 +58,14 @@ def safe_image_path(root: Path, rel_name: str) -> Path | None:
 
 
 def locate_sparse_model(recon_dir: Path) -> Path:
-    """Locate a COLMAP sparse model directory under `recon_dir`, safely extracting any `.tar` bundles first."""
+    """Locate a COLMAP sparse model under `recon_dir`, safely extracting any `.tar` bundles first.
+
+    A bundle numbers its clusters largest first, so the first folder by name is the largest cluster.
+    """
     for tar_path in recon_dir.rglob("*.tar"):
         safe_extract_tar(tar_path, recon_dir / "_extracted")
     for marker in ("cameras.bin", "cameras.txt"):
-        found = next(recon_dir.rglob(marker), None)
+        found = min(recon_dir.rglob(marker), default=None)
         if found is not None:
             return found.parent
     raise FileNotFoundError(f"No COLMAP sparse model found under {recon_dir}")
