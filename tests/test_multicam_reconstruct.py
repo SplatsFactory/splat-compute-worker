@@ -14,7 +14,7 @@ import pytest
 
 from splat_gpu_kernels import cli as kernels_cli
 from splat_gpu_kernels import reconstruct as colmap_utils
-from splat_gpu_kernels.reconstruct import normalize_camera_model_name
+from splat_gpu_kernels.reconstruct import normalize_camera_model_name, run_mapping
 from splat_gpu_kernels.train import gsplat_trainer
 
 
@@ -376,10 +376,9 @@ def _make_fake_reconstruct_pycolmap(
         def __init__(self, name: str, cam_id: int, reg: bool):
             self.name = name
             self.camera_id = cam_id
-            self._reg = reg
-
-        def has_pose(self) -> bool:
-            return self._reg
+            self.has_pose = reg
+            self.frame_id = name
+            self.num_points3D = 100
 
     class _Pt:
         xyz = [1.0, 2.0, 3.0]
@@ -397,7 +396,7 @@ def _make_fake_reconstruct_pycolmap(
             self.points3D = {1: _Pt(), 2: _Pt()}
 
         def num_reg_images(self) -> int:
-            return sum(1 for im in self.images.values() if im.has_pose())
+            return sum(1 for im in self.images.values() if im.has_pose)
 
         def num_points3D(self) -> int:
             return len(self.points3D)
@@ -575,6 +574,32 @@ def test_reconstruct_returns_every_cluster_worth_keeping(tmp_path: Path, monkeyp
     with tarfile.open(tmp_path / "out" / "reconstruction-bundle.tar") as tar:
         files = {m.name: tar.extractfile(m).read().decode() for m in tar if m.isfile()}
     assert files == {f"sparse/{i}/images.bin": str(size) for i, size in enumerate(kept)}
+
+
+def test_glomap_photos_without_matches_are_left_out(tmp_path: Path):
+    class _Scene(_ClusterModel):
+        def __init__(self, points_by_image: list[tuple[int, int]]):
+            self.images = {
+                i: types.SimpleNamespace(has_pose=True, frame_id=frame, num_points3D=points)
+                for i, (frame, points) in enumerate(points_by_image)
+            }
+
+        def num_reg_images(self) -> int:
+            return sum(image.has_pose for image in self.images.values())
+
+        def deregister_frame(self, frame_id: int) -> None:
+            for image in self.images.values():
+                image.has_pose = image.has_pose and image.frame_id != frame_id
+
+    # Frame 3 is a rig: one of its photos sees little, but the other one places both.
+    scene, stray = _Scene([(1, 88), (2, 3), (3, 0), (3, 500)]), _Scene([(1, 0)])
+    fake = types.SimpleNamespace(
+        calibrate_view_graph=lambda _: True, global_mapping=lambda *_: {0: scene, 1: stray}
+    )
+    warnings: list[str] = []
+    maps = run_mapping(fake, tmp_path, tmp_path, tmp_path, "glomap", on_warning=warnings.append)
+    assert list(maps) == [0] and [i.has_pose for i in scene.images.values()] == [True, False, True, True]
+    assert len(warnings) == 1 and "2 images" in warnings[0]
 
 
 def test_reconstruct_fails_before_matching_when_glomap_is_missing(tmp_path: Path, monkeypatch):
