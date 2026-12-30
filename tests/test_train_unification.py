@@ -12,9 +12,8 @@ from typing import Any
 
 import pytest
 
-from splat_compute_worker import cuda_train, remote_payload
-from splat_compute_worker.runners import LocalCUDARunner
-from splat_compute_worker.store import JobStore
+from splat_gpu_kernels import cli as kernels_cli
+from splat_gpu_kernels.train import gsplat_trainer
 
 
 class _FakeArray:
@@ -383,7 +382,7 @@ def test_prepare_training_frames_undistorts_scales_and_never_preloads(tmp_path: 
 
     import pycolmap
 
-    frames, _, _, _ = cuda_train.prepare_training_frames(
+    frames, _, _, _ = gsplat_trainer.prepare_training_frames(
         pycolmap=pycolmap,
         sparse_dir=sp,
         images_dir=cap,
@@ -403,69 +402,40 @@ def test_prepare_training_frames_undistorts_scales_and_never_preloads(tmp_path: 
         assert str(fr["path"]).startswith(str(tmp_path / "undistorted"))
 
 
-@pytest.mark.parametrize("runner_kind", ["local", "colab"])
-def test_both_runners_undistort_scale_maxres_and_stream_from_disk(
-    tmp_path: Path, monkeypatch, runner_kind: str
+def test_run_train_job_undistorts_scales_maxres_and_streams_from_disk(
+    tmp_path: Path, monkeypatch
 ):
     names = [f"frame_{i:03d}.jpg" for i in range(6)]
     trace = _install_fake_training_stack(monkeypatch, frame_names=names, orig_size=(2000, 1000))
-    monkeypatch.setattr(cuda_train, "export_compact_gsplat_preview_ply", lambda *a, **kw: 0)
+    monkeypatch.setattr(gsplat_trainer, "export_compact_gsplat_preview_ply", lambda *a, **kw: 0)
 
-    if runner_kind == "local":
-        store = JobStore(tmp_path / "store")
-        rec, _ = store.create_or_get_job(
-            {
-                "jobId": "train-unify-local",
-                "stage": "train",
-                "attemptId": "t1",
-                "sourceCaptureId": "c1",
-                "trainingConfig": {
-                    "iterations": 3,
-                    "maxSplats": 1000,
-                    "maxResolution": 1000,
-                    "previewIntervalSteps": 100,
-                    "previewRenderIntervalSteps": 100,
-                },
-                "files": [],
-            }
-        )
-        _seed_inputs(
-            store.input_dir(rec.job_id, "capture"),
-            store.input_dir(rec.job_id, "reconstruction") / "sparse" / "0",
-            names,
-        )
-        runner = LocalCUDARunner(store)
-        runner._run_train(rec, threading.Event())
-        final_rec = store.get_job(rec.job_id)
-        assert final_rec is not None and final_rec.state == "succeeded"
-        events_text = store.events_log_path(rec.job_id).read_text(encoding="utf-8")
-    else:
-        in_dir = tmp_path / "inputs"
-        out_dir = tmp_path / "out"
-        _seed_inputs(in_dir / "capture", in_dir / "reconstruction" / "sparse" / "0", names)
-        monkeypatch.setattr(remote_payload, "INPUT_DIR", in_dir)
-        monkeypatch.setattr(remote_payload, "OUT_DIR", out_dir)
-        monkeypatch.setattr(remote_payload, "EVENTS_PATH", out_dir / "events.jsonl")
-        monkeypatch.setattr(remote_payload, "DONE_PATH", out_dir / "DONE")
-        monkeypatch.setattr(remote_payload, "ensure_packages", lambda pkgs: None)
-        monkeypatch.setattr(remote_payload, "_ensure_cuda_arch_env", lambda: None)
-        remote_payload.run_train(
-            {
-                "stage": "train",
-                "trainingConfig": {
-                    "iterations": 3,
-                    "maxSplats": 1000,
-                    "maxResolution": 1000,
-                    "previewIntervalSteps": 100,
-                    "previewRenderIntervalSteps": 100,
-                },
-            }
-        )
-        events_text = (out_dir / "events.jsonl").read_text(encoding="utf-8")
+    in_dir = tmp_path / "inputs"
+    out_dir = tmp_path / "out"
+    _seed_inputs(in_dir / "capture", in_dir / "reconstruction" / "sparse" / "0", names)
+    emitted: list[dict[str, Any]] = []
+
+    outcome = kernels_cli.run_train_job(
+        {
+            "stage": "train",
+            "trainingConfig": {
+                "iterations": 3,
+                "maxSplats": 1000,
+                "maxResolution": 1000,
+                "previewIntervalSteps": 100,
+                "previewRenderIntervalSteps": 100,
+            },
+        },
+        inputs_dir=in_dir,
+        output_dir=out_dir,
+        emit_fn=emitted.append,
+        query_gpu_fn=lambda: {},
+        ensure_cuda_arch_fn=lambda: None,
+    )
+    assert outcome["cancelled"] is False
 
     # 1. Distorted SIMPLE_RADIAL cameras were undistorted to PINHOLE before training.
     assert len(trace["undistort_calls"]) == 1
-    assert any(json.loads(line).get("subphase") == "undistort" for line in events_text.splitlines() if line.strip())
+    assert any(ev.get("subphase") == "undistort" for ev in emitted)
 
     # 2. maxResolution=1000 scaled both image resize target and intrinsics K consistently.
     assert len(trace["raster_calls"]) == 3
@@ -483,30 +453,29 @@ def test_both_runners_undistort_scale_maxres_and_stream_from_disk(
     assert len(trace["export_calls"]) == 1
 
 
-def test_local_train_respects_cancel_event(tmp_path: Path, monkeypatch):
+def test_run_gsplat_training_respects_cancel_event(tmp_path: Path, monkeypatch):
     names = ["a.jpg", "b.jpg"]
     trace = _install_fake_training_stack(monkeypatch, frame_names=names, initial_model="PINHOLE")
-    store = JobStore(tmp_path / "cancel-store")
-    rec, _ = store.create_or_get_job(
-        {
-            "jobId": "train-cancel-1",
-            "stage": "train",
-            "attemptId": "c1",
-            "sourceCaptureId": "s1",
-            "trainingConfig": {"iterations": 10, "maxSplats": 500},
-            "files": [],
-        }
-    )
-    _seed_inputs(
-        store.input_dir(rec.job_id, "capture"),
-        store.input_dir(rec.job_id, "reconstruction") / "sparse" / "0",
-        names,
-    )
+    cap = tmp_path / "capture"
+    sp = tmp_path / "sparse" / "0"
+    _seed_inputs(cap, sp, names)
     cancel_ev = threading.Event()
     cancel_ev.set()
-    LocalCUDARunner(store)._run_train(rec, cancel_ev)
-    final_rec = store.get_job(rec.job_id)
-    assert final_rec is not None and final_rec.state == "cancelled"
+    outcome = gsplat_trainer.run_gsplat_training(
+        sparse_dir=sp,
+        images_dir=cap,
+        undistort_dir=tmp_path / "undist",
+        output_dir=tmp_path / "out",
+        final_ply_name="final.ply",
+        iterations=10,
+        max_splats=500,
+        preview_interval=100,
+        preview_max_splats=500,
+        render_interval=100,
+        device="cpu",
+        cancel_ev=cancel_ev,
+    )
+    assert outcome["cancelled"] is True
     assert trace["raster_calls"] == []
     assert trace["export_calls"] == []
 
@@ -521,7 +490,7 @@ def test_train_rejects_distorted_cameras_without_undistort_images(tmp_path: Path
     import pycolmap
 
     with pytest.raises(RuntimeError, match="undistort_images is unavailable"):
-        cuda_train.prepare_training_frames(
+        gsplat_trainer.prepare_training_frames(
             pycolmap=pycolmap,
             sparse_dir=sp,
             images_dir=cap,

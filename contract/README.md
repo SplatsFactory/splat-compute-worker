@@ -4,7 +4,7 @@ Single-source-of-truth schema and deterministic golden fixtures shared by:
 
 - **Swift (`Splats`)**: `SplatHTTPComputeClient`
 - **Rust (`splat-worker`)**: HTTP v1 server, durable job store, resumable uploads, SSE fan-out, and kernel IPC host
-- **Python (`splat-compute-worker` / `splat-gpu-kernels`)**: reference HTTP v1 implementation and CUDA/COLMAP/gsplat/refine kernels
+- **Python (`splat-gpu-kernels`)**: stateless CUDA/COLMAP/gsplat/refine kernels and deterministic Colab `.pyz` payload
 
 ## Files
 
@@ -37,13 +37,13 @@ Consumers validate payloads in two layers:
 - Rust `splat-worker` validates HTTP v1 submissions and passes a `KernelJobInput` JSON document to `splat-gpu-kernels` with resolved `inputDir`, `outputDir`, and normalized `submission`.
 - Python `splat-gpu-kernels` emits one `KernelNDJSONEvent` JSON object per line.
 - For artifacts, kernels emit `kernelArtifact` (relative path under `outputDir`); the host hashes (`sha256`), sizes (`byteCount`), registers an `ArtifactMetadata` record, assigns a monotonic `sequence`, and emits a standard HTTP v1 `JobEvent` over SSE.
-- Colab bridge kernels continue to emit `remoteArtifact` (`remotePath`) using the same schema.
+- Stateless Colab `.pyz` kernels emit `remoteArtifact` (`remotePath`) using the same schema.
 
 ## Consumer Conformance Checks
 
 - **Python (`pytest`)**: `uv run --extra dev pytest tests/test_contract_conformance.py`
   - Validates every valid golden fixture against its `$defs` entry in `contract/protocol.schema.json`.
-  - Runs `splat_compute_worker.protocol.validate_job_submission` against every valid submission fixture and every negative vector in `golden_fixtures/invalid_submissions.json`.
+  - Verifies structural rejection against `contract/protocol.schema.json` and error-code integrity for `golden_fixtures/invalid_submissions.json`.
 - **Rust (`cargo test`)**: deserialize each `valid_*.json` fixture into `serde` wire structs, validate against `contract/protocol.schema.json`, and assert every entry in `invalid_submissions.json` is rejected with `expectedErrorCode`.
 - **Swift (`swift test`)**: decode each `valid_*.json` fixture with `JSONDecoder`, round-trip encode/decode `JobSubmission` / `JobEvent` / `HealthResponse` / `StatusResponse`, and assert client-side preflight rejects `invalid_submissions.json` vectors.
 

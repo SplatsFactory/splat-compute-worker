@@ -5,16 +5,12 @@ from __future__ import annotations
 import json
 import math
 import re
-import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from splat_compute_worker.colab_bridge import ColabBridgeConfig, ColabBridgeRunner
-from splat_compute_worker.protocol import sha256_bytes, validate_job_submission
-from splat_compute_worker.runners import MockRunner
-from splat_compute_worker.store import JobStore
+from splat_gpu_kernels import cli as kernels_cli
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CONTRACT_DIR = REPO_ROOT / "contract"
@@ -352,36 +348,8 @@ def test_valid_events_stream_covers_required_kinds_and_monotonic_sequence():
     assert any(ev.get("result") for ev in events)
 
 
-@pytest.mark.parametrize(
-    "fixture_name",
-    [
-        "valid_reconstruct_single_camera.json",
-        "valid_reconstruct_multicam_pairs.json",
-        "valid_train_gsplat.json",
-        "valid_refine_water_reflective.json",
-        "valid_refine_fill_angles.json",
-    ],
-)
-def test_valid_submission_fixtures_pass_protocol_validator(fixture_name: str):
-    schema = _load_json(SCHEMA_PATH)
-    payload = _load_json(FIXTURES_DIR / fixture_name)
-    normalized = validate_job_submission(
-        payload,
-        allowed_refine_models=("difix_ref", "genfusion", "mock"),
-    )
-    assert normalized["stage"] == payload["stage"]
-    if payload["stage"] in ("reconstruct", "train"):
-        assert "refineConfig" not in normalized
-    else:
-        assert "refineConfig" in normalized
-
-    # Normalized payload must also conform cleanly to the wire schema.
-    errors = _validate_def(schema, "JobSubmission", normalized)
-    assert not errors, f"Normalized {fixture_name} failed JobSubmission schema: {errors}"
-
-
 # ---------------------------------------------------------------------------
-# 3. Invalid Submission Vectors Rejected by Protocol Validator (and Schema where Structural)
+# 3. Invalid Submission Vectors Rejected by Structural JSON Schema
 # ---------------------------------------------------------------------------
 
 
@@ -408,7 +376,7 @@ _STRUCTURAL_SCHEMA_INVALID_CASES = frozenset(
 )
 
 
-def test_invalid_submissions_rejected_by_protocol_and_schema():
+def test_invalid_submissions_rejected_by_schema():
     schema = _load_json(SCHEMA_PATH)
     cases = _load_json(FIXTURES_DIR / "invalid_submissions.json")
     assert isinstance(cases, list) and len(cases) >= 20
@@ -422,203 +390,78 @@ def test_invalid_submissions_rejected_by_protocol_and_schema():
         seen_names.add(name)
         assert case["expectedErrorCode"] in valid_error_codes
 
-        allowed_models = case.get("allowedRefineModels", ["difix_ref", "genfusion", "mock"])
-        with pytest.raises(ValueError):
-            validate_job_submission(
-                case["payload"],
-                allowed_refine_models=allowed_models,
-            )
-
         if name in _STRUCTURAL_SCHEMA_INVALID_CASES:
             schema_errors = _validate_def(schema, "JobSubmission", case["payload"])
             assert schema_errors, f"Expected structural schema rejection for {name!r}, but schema accepted it"
 
 
 # ---------------------------------------------------------------------------
-# 4. Live Worker Runtime Payloads Conform to Schema (Zero Drift Proof)
+# 4. Docs Example & Stateless Kernel NDJSON Output Conform to Schema
 # ---------------------------------------------------------------------------
 
 
-def test_runtime_worker_responses_and_events_conform_to_schema(tmp_path: Path, monkeypatch):
+def test_http_v1_spec_refine_doc_example_conforms_to_schema():
     schema = _load_json(SCHEMA_PATH)
-    store = JobStore(tmp_path / "conformance-data")
-    runner = MockRunner(store, step_delay_seconds=0.0, enabled_refine_models=("mock", "difix_ref"))
+    spec_path = REPO_ROOT / "docs" / "http-v1-spec.md"
+    text = spec_path.read_text(encoding="utf-8")
+    section = text.split('#### `stage: "refine"` Submission', 1)[1]
+    match = re.search(r"```json\s*(\{.*?\})\s*```", section, re.DOTALL)
+    assert match is not None, "Expected refine JSON example in docs/http-v1-spec.md"
+    example = json.loads(match.group(1))
+    for f in example["files"]:
+        if f["sha256"] == "...":
+            f["sha256"] = "0" * 64
+    errors = _validate_def(schema, "JobSubmission", example)
+    assert not errors, f"docs/http-v1-spec.md refine example failed JobSubmission schema: {errors}"
+    assert {f["role"] for f in example["files"]} == {"splat", "capture", "reconstruction"}
+    assert example["refineConfig"]["model"] == "difix_ref"
 
-    # 1. HealthResponse from MockRunner
-    health = {
-        "ok": True,
-        "protocolVersion": 1,
-        "workerId": "worker-conformance",
-        **runner.health_metadata(),
-    }
-    assert not _validate_def(schema, "HealthResponse", health)
 
-    # 2. StatusResponse from ColabBridgeRunner (mocked colab binary)
-    from splat_compute_worker import colab_bridge
+def test_kernel_cli_emitted_ndjson_events_conform_to_schema(tmp_path: Path, monkeypatch):
+    schema = _load_json(SCHEMA_PATH)
 
-    monkeypatch.setattr(colab_bridge, "resolve_colab_binary", lambda _b="colab": "/usr/local/bin/colab")
-    colab_runner = ColabBridgeRunner(
-        store,
-        config=ColabBridgeConfig(gpu="L4"),
-        command_runner=lambda args, timeout: subprocess.CompletedProcess(
-            args, 0, "Current balance: 123.45\nUsage rate: 2.73/hr\nActive sessions: 1\n", ""
-        ),
+    def _fake_train(sub: dict[str, Any], *, inputs_dir: Path, output_dir: Path, emit_fn: Any, **kw: Any):
+        emit_fn(
+            {
+                "kind": "progress",
+                "phase": "training",
+                "subphase": "gsplat",
+                "detail": "Step 100 / 100",
+                "current": 100,
+                "total": 100,
+            }
+        )
+        emit_fn(
+            {
+                "kind": "artifact",
+                "phase": "exporting",
+                "detail": "Final trained PLY ready",
+                "remoteArtifact": {
+                    "kind": "splat-ply",
+                    "label": "gsplat_100.ply",
+                    "remotePath": str(output_dir / "gsplat_100.ply"),
+                    "step": 100,
+                },
+            }
+        )
+        emit_fn({"kind": "finished", "phase": "completed", "detail": "Trained 100 steps on GPU"})
+        return {}
+
+    monkeypatch.setattr(kernels_cli, "run_train_job", _fake_train)
+
+    job_dir = tmp_path / "job_in"
+    out_dir = tmp_path / "job_out"
+    ev_file = tmp_path / "events.jsonl"
+    job_dir.mkdir()
+    (job_dir / "submission.json").write_text(json.dumps({"stage": "train"}), encoding="utf-8")
+
+    rc = kernels_cli.main(
+        ["run", "--job-dir", str(job_dir), "--output-dir", str(out_dir), "--events-out", str(ev_file)]
     )
-    colab_health = {
-        "ok": True,
-        "protocolVersion": 1,
-        "workerId": "worker-colab",
-        **colab_runner.health_metadata(),
-    }
-    assert not _validate_def(schema, "HealthResponse", colab_health)
-    assert not _validate_def(schema, "StatusResponse", colab_runner.status_metadata(force_refresh=True))
-
-    # 3. JobCreatedResponse, FileUploadResponse, JobStatusResponse, JobListResponse, JobEvent
-    frame = b"fake-jpeg-bytes"
-    rec, created = store.create_or_get_job(
-        {
-            "jobId": "job-live-recon-1",
-            "stage": "reconstruct",
-            "attemptId": "att-live-1",
-            "sourceCaptureId": "cap-live-1",
-            "files": [
-                {
-                    "role": "capture",
-                    "relativePath": "cam-01/frame_001.jpg",
-                    "byteCount": len(frame),
-                    "sha256": sha256_bytes(frame),
-                }
-            ],
-        }
-    )
-    assert created is True
-    assert not _validate_def(schema, "JobCreatedResponse", store.creation_response(rec))
-
-    upload_resp = store.receive_file_chunk(
-        job_id=rec.job_id,
-        role="capture",
-        relative_path="cam-01/frame_001.jpg",
-        offset=0,
-        total_bytes=len(frame),
-        expected_sha256=sha256_bytes(frame),
-        is_final=True,
-        data=frame,
-    )
-    assert not _validate_def(schema, "FileUploadResponse", upload_resp)
-
-    import threading
-
-    cancel_ev = threading.Event()
-    store.mark_state(rec.job_id, "running")
-    runner.execute(rec, cancel_ev)
-
-    rec_final = store.get_job(rec.job_id)
-    assert rec_final is not None and rec_final.state == "succeeded"
-    assert not _validate_def(schema, "JobStatusResponse", store.status_dict(rec_final))
-    assert not _validate_def(schema, "JobListResponse", {"jobs": store.query_jobs()})
-
-    events = store.read_events_after(rec.job_id, 0)
-    assert len(events) > 0
-    for ev in events:
-        errors = _validate_def(schema, "JobEvent", ev)
-        assert not errors, f"Runtime reconstruct JobEvent failed schema validation: {errors}"
-
-    # 4. Runtime train job events & status
-    train_rec, _ = store.create_or_get_job(
-        {
-            "jobId": "job-live-train-1",
-            "stage": "train",
-            "attemptId": "att-live-train-1",
-            "sourceCaptureId": "cap-live-1",
-            "trainingConfig": {"iterations": 200, "maxSplats": 10000},
-            "files": [
-                {
-                    "role": "capture",
-                    "relativePath": "cam-01/frame_001.jpg",
-                    "byteCount": len(frame),
-                    "sha256": sha256_bytes(frame),
-                }
-            ],
-        }
-    )
-    assert not _validate_def(schema, "JobCreatedResponse", store.creation_response(train_rec))
-    store.mark_state(train_rec.job_id, "running")
-    runner.execute(train_rec, cancel_ev)
-    train_final = store.get_job(train_rec.job_id)
-    assert train_final is not None and train_final.state == "succeeded"
-    assert not _validate_def(schema, "JobStatusResponse", store.status_dict(train_final))
-    for ev in store.read_events_after(train_rec.job_id, 0):
-        errors = _validate_def(schema, "JobEvent", ev)
-        assert not errors, f"Runtime train JobEvent failed schema validation: {errors}"
-
-    # 5. Runtime refine job events & status (including eval + surfaceConstraints)
-    import struct
-
-    ply_header = (
-        "ply\n"
-        "format binary_little_endian 1.0\n"
-        "element vertex 4\n"
-        "property float x\nproperty float y\nproperty float z\n"
-        "property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n"
-        "property float opacity\n"
-        "property float scale_0\nproperty float scale_1\nproperty float scale_2\n"
-        "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n"
-        "end_header\n"
-    ).encode("ascii")
-    ply_bytes = ply_header + b"".join(
-        struct.pack("<14f", float(i), 0.0, 0.0, 0.1, 0.2, 0.3, 2.0, -3.0, -3.0, -3.0, 1.0, 0.0, 0.0, 0.0)
-        for i in range(4)
-    )
-    refine_rec, _ = store.create_or_get_job(
-        {
-            "jobId": "job-live-refine-1",
-            "stage": "refine",
-            "attemptId": "att-live-refine-1",
-            "sourceCaptureId": "cap-live-1",
-            "refineConfig": {
-                "mode": "water_reflective",
-                "model": "mock",
-                "strength": "balanced",
-                "distillSteps": 200,
-                "metersPerSourceUnit": 1.0,
-                "surfaceConstraints": [
-                    {
-                        "kind": "water",
-                        "center": [0.0, 0.0, 0.0],
-                        "rotationXYZW": [0.0, 0.0, 0.0, 1.0],
-                        "halfExtentsXZ": [2.0, 3.0],
-                        "thicknessMeters": 0.25,
-                    }
-                ],
-            },
-            "files": [
-                {
-                    "role": "splat",
-                    "relativePath": "parent.ply",
-                    "byteCount": len(ply_bytes),
-                    "sha256": sha256_bytes(ply_bytes),
-                }
-            ],
-        },
-        allowed_refine_models=runner.enabled_refine_models(),
-    )
-    assert not _validate_def(schema, "JobCreatedResponse", store.creation_response(refine_rec))
-    splat_upload = store.receive_file_chunk(
-        job_id=refine_rec.job_id,
-        role="splat",
-        relative_path="parent.ply",
-        offset=0,
-        total_bytes=len(ply_bytes),
-        expected_sha256=sha256_bytes(ply_bytes),
-        is_final=True,
-        data=ply_bytes,
-    )
-    assert not _validate_def(schema, "FileUploadResponse", splat_upload)
-    store.mark_state(refine_rec.job_id, "running")
-    runner.execute(refine_rec, cancel_ev)
-    refine_final = store.get_job(refine_rec.job_id)
-    assert refine_final is not None and refine_final.state == "succeeded"
-    assert not _validate_def(schema, "JobStatusResponse", store.status_dict(refine_final))
-    for ev in store.read_events_after(refine_rec.job_id, 0):
-        errors = _validate_def(schema, "JobEvent", ev)
-        assert not errors, f"Runtime refine JobEvent failed schema validation: {errors}"
+    assert rc == 0
+    lines = [ln for ln in ev_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(lines) == 3
+    for idx, ln in enumerate(lines):
+        ev = json.loads(ln)
+        errors = _validate_def(schema, "KernelNDJSONEvent", ev)
+        assert not errors, f"KernelNDJSONEvent[{idx}] failed schema validation: {errors}"

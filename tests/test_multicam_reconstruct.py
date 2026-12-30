@@ -2,27 +2,19 @@
 
 from __future__ import annotations
 
-import json
+import hashlib
 import sqlite3
-import subprocess
 import sys
-import threading
-import time
 import types
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from splat_compute_worker import colmap_utils, cuda_train, remote_payload
-from splat_compute_worker.colab_bridge import ColabBridgeConfig, ColabBridgeRunner
-from splat_compute_worker.protocol import (
-    normalize_camera_model_name,
-    sha256_bytes,
-    validate_job_submission,
-)
-from splat_compute_worker.runners import LocalCUDARunner, MockRunner
-from splat_compute_worker.store import JobConflictError, JobStore
+from splat_gpu_kernels import cli as kernels_cli
+from splat_gpu_kernels import reconstruct as colmap_utils
+from splat_gpu_kernels.reconstruct import normalize_camera_model_name
+from splat_gpu_kernels.train import gsplat_trainer
 
 
 def _file_entry(role: str, rel: str, payload: bytes = b"x") -> dict[str, Any]:
@@ -30,7 +22,7 @@ def _file_entry(role: str, rel: str, payload: bytes = b"x") -> dict[str, Any]:
         "role": role,
         "relativePath": rel,
         "byteCount": len(payload),
-        "sha256": sha256_bytes(payload),
+        "sha256": hashlib.sha256(payload).hexdigest(),
     }
 
 
@@ -64,139 +56,37 @@ def _create_colmap_db(db_path: Path, rows: list[tuple[int, str, int, int]]) -> N
 
 
 # ---------------------------------------------------------------------------
-# 1. protocol.py validation & backward-compatible idempotency
+# 1. Camera model normalization & pycolmap 4.x extract_features_compat
 # ---------------------------------------------------------------------------
 
 
-def test_legacy_reconstruction_config_unchanged_and_idempotent(tmp_path: Path):
-    payload = {
-        "jobId": "legacy-recon-1",
-        "stage": "reconstruct",
-        "attemptId": "a1",
-        "sourceCaptureId": "c1",
-        "files": [],
-    }
-    norm = validate_job_submission(payload)
-    assert norm["reconstructionConfig"] == {
-        "solver": "glomap",
-        "matcher": "exhaustive",
-        "cameraModel": "SIMPLE_RADIAL",
-        "singleCamera": True,
-        "useGpu": True,
-    }
-    assert "cameraGrouping" not in norm["reconstructionConfig"]
-    assert "cameraModelsByGroup" not in norm["reconstructionConfig"]
-    assert "matchPairsPath" not in norm["reconstructionConfig"]
-
-    store = JobStore(tmp_path / "store")
-    rec1, created1 = store.create_or_get_job(payload)
-    rec2, created2 = store.create_or_get_job(payload)
-    assert created1 is True and created2 is False
-    assert rec1.job_id == rec2.job_id
-
-    # Resubmitting same jobId with a new Phase 2A field must conflict (409).
-    with pytest.raises(JobConflictError):
-        store.create_or_get_job(
-            {
-                **payload,
-                "reconstructionConfig": {"cameraGrouping": "per_folder"},
-            }
-        )
-
-
-def test_protocol_normalizes_multicam_config_and_validates_errors():
+def test_normalize_camera_model_name_and_extract_features_compat():
     assert normalize_camera_model_name("simple-radial") == "SIMPLE_RADIAL"
     assert normalize_camera_model_name("opencv-fisheye") == "OPENCV_FISHEYE"
 
-    pairs_bytes = b"cam-01-wide/a.jpg cam-02-ultra/a.jpg\n"
-    sub = validate_job_submission(
-        {
-            "stage": "reconstruct",
-            "attemptId": "a1",
-            "sourceCaptureId": "c1",
-            "reconstructionConfig": {
-                "solver": "glomap",
-                "cameraModel": "simple-radial",
-                "cameraGrouping": "per_folder",
-                "cameraModelsByGroup": {
-                    "cam-03-tele": "simple-radial",
-                    "cam-02-ultra": "opencv",
-                    "cam-01-wide": "simple-radial",
-                },
-                "matchPairsPath": "colmap-match-pairs.txt",
-            },
-            "files": [
-                _file_entry("capture", "cam-01-wide/a.jpg"),
-                _file_entry("capture", "cam-02-ultra/a.jpg"),
-                _file_entry("reconstruction", "colmap-match-pairs.txt", pairs_bytes),
-            ],
-        }
+    fake = _FakeExtractPycolmap()
+    colmap_utils.extract_features_compat(
+        fake,
+        Path("/work/db"),
+        Path("/imgs"),
+        camera_mode=fake.CameraMode.SINGLE,
+        camera_model="SIMPLE_RADIAL",
     )
-    rcfg = sub["reconstructionConfig"]
-    assert rcfg["cameraModel"] == "SIMPLE_RADIAL"
-    assert rcfg["cameraGrouping"] == "per_folder"
-    assert rcfg["matcher"] == "pairs"
-    assert rcfg["matchPairsPath"] == "colmap-match-pairs.txt"
-    assert list(rcfg["cameraModelsByGroup"].items()) == [
-        ("cam-01-wide", "SIMPLE_RADIAL"),
-        ("cam-02-ultra", "OPENCV"),
-        ("cam-03-tele", "SIMPLE_RADIAL"),
-    ]
+    assert fake.calls[0]["db"] == "/work/db"
+    assert fake.calls[0]["images"] == "/imgs"
+    assert fake.calls[0]["camera_model"] == "SIMPLE_RADIAL"
+    assert "device" not in fake.calls[0]
 
-    # matchPairsPath declared under role='capture' is also accepted.
-    sub_cap = validate_job_submission(
-        {
-            "stage": "reconstruct",
-            "attemptId": "a2",
-            "sourceCaptureId": "c1",
-            "reconstructionConfig": {"matcher": "pairs", "matchPairsPath": "pairs.txt"},
-            "files": [_file_entry("capture", "pairs.txt", pairs_bytes)],
-        }
+    colmap_utils.extract_features_compat(
+        fake,
+        "/db",
+        "/imgs",
+        camera_mode=fake.CameraMode.AUTO,
+        camera_model="OPENCV",
+        device="cuda",
     )
-    assert sub_cap["reconstructionConfig"]["matcher"] == "pairs"
-
-    base = {"stage": "reconstruct", "attemptId": "a1", "sourceCaptureId": "c1", "files": []}
-    # Invalid cameraGrouping
-    with pytest.raises(ValueError, match="cameraGrouping"):
-        validate_job_submission({**base, "reconstructionConfig": {"cameraGrouping": "per_lens"}})
-    # Invalid matcher
-    with pytest.raises(ValueError, match="matcher"):
-        validate_job_submission({**base, "reconstructionConfig": {"matcher": "vocab_tree"}})
-    # matcher='pairs' without matchPairsPath
-    with pytest.raises(ValueError, match="matchPairsPath is required"):
-        validate_job_submission({**base, "reconstructionConfig": {"matcher": "pairs"}})
-    # Contradictory matcher != 'pairs' with matchPairsPath
-    with pytest.raises(ValueError, match="requires matcher='pairs'"):
-        validate_job_submission(
-            {
-                **base,
-                "reconstructionConfig": {"matcher": "exhaustive", "matchPairsPath": "pairs.txt"},
-                "files": [_file_entry("reconstruction", "pairs.txt", pairs_bytes)],
-            }
-        )
-    # Undeclared matchPairsPath
-    with pytest.raises(ValueError, match="must match a declared file"):
-        validate_job_submission(
-            {**base, "reconstructionConfig": {"matcher": "pairs", "matchPairsPath": "missing.txt"}}
-        )
-    # Traversal in matchPairsPath
-    with pytest.raises(ValueError, match="Path traversal"):
-        validate_job_submission(
-            {**base, "reconstructionConfig": {"matcher": "pairs", "matchPairsPath": "../pairs.txt"}}
-        )
-    # Invalid group keys and models
-    with pytest.raises(ValueError, match="Invalid camera group name"):
-        validate_job_submission(
-            {**base, "reconstructionConfig": {"cameraModelsByGroup": {"cam/sub": "OPENCV"}}}
-        )
-    with pytest.raises(ValueError, match="Invalid camera group name"):
-        validate_job_submission(
-            {**base, "reconstructionConfig": {"cameraModelsByGroup": {"../cam": "OPENCV"}}}
-        )
-    with pytest.raises(ValueError, match="Invalid camera model name"):
-        validate_job_submission(
-            {**base, "reconstructionConfig": {"cameraModelsByGroup": {"cam-01": "BAD MODEL!"}}}
-        )
+    assert fake.calls[1]["camera_model"] == "OPENCV"
+    assert fake.calls[1]["device"] == "cuda"
 
 
 # ---------------------------------------------------------------------------
@@ -541,9 +431,8 @@ def _make_fake_reconstruct_pycolmap(
     return mod, trace
 
 
-@pytest.mark.parametrize("runner_kind", ["local", "colab"])
 def test_reconstruct_emits_camera_groups_and_warns_on_dropped_lens(
-    tmp_path: Path, monkeypatch, runner_kind: str
+    tmp_path: Path, monkeypatch
 ):
     groups = {
         "cam-01-wide": ["w1.jpg", "w2.jpg"],
@@ -571,7 +460,7 @@ def test_reconstruct_emits_camera_groups_and_warns_on_dropped_lens(
     monkeypatch.setitem(sys.modules, "numpy", fake_np)
 
     submission = {
-        "jobId": f"recon-multicam-{runner_kind}",
+        "jobId": "recon-multicam-kernel",
         "stage": "reconstruct",
         "attemptId": "a1",
         "sourceCaptureId": "c1",
@@ -580,9 +469,9 @@ def test_reconstruct_emits_camera_groups_and_warns_on_dropped_lens(
             "matcher": "pairs",
             "cameraGrouping": "per_folder",
             "cameraModelsByGroup": {
-                "cam-01-wide": "simple-radial",
-                "cam-02-ultra": "opencv",
-                "cam-03-tele": "simple-radial",
+                "cam-01-wide": "SIMPLE_RADIAL",
+                "cam-02-ultra": "OPENCV",
+                "cam-03-tele": "SIMPLE_RADIAL",
             },
             "matchPairsPath": "colmap-match-pairs.txt",
         },
@@ -598,38 +487,21 @@ def test_reconstruct_emits_camera_groups_and_warns_on_dropped_lens(
         {"group": "cam-03-tele", "totalImages": 2, "registeredImages": 0, "cameraModel": "SIMPLE_RADIAL"},
     ]
 
-    if runner_kind == "local":
-        store = JobStore(tmp_path / "store")
-        rec, _ = store.create_or_get_job(submission)
-        _seed_multicam_images(store.input_dir(rec.job_id, "capture"), groups)
-        (store.input_dir(rec.job_id, "reconstruction") / "colmap-match-pairs.txt").write_bytes(pairs_bytes)
-        LocalCUDARunner(store)._run_reconstruct(rec, threading.Event())
-        final_rec = store.get_job(rec.job_id)
-        assert final_rec is not None and final_rec.state == "succeeded"
-        assert final_rec.result is not None and final_rec.result["cameraGroups"] == expected_groups
-        events = [
-            json.loads(line)
-            for line in store.events_log_path(rec.job_id).read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
-    else:
-        in_dir = tmp_path / "inputs"
-        out_dir = tmp_path / "out"
-        _seed_multicam_images(in_dir / "capture", groups)
-        (in_dir / "reconstruction").mkdir(parents=True, exist_ok=True)
-        (in_dir / "reconstruction" / "colmap-match-pairs.txt").write_bytes(pairs_bytes)
-        monkeypatch.setattr(remote_payload, "INPUT_DIR", in_dir)
-        monkeypatch.setattr(remote_payload, "OUT_DIR", out_dir)
-        monkeypatch.setattr(remote_payload, "EVENTS_PATH", out_dir / "events.jsonl")
-        monkeypatch.setattr(remote_payload, "DONE_PATH", out_dir / "DONE")
-        monkeypatch.setattr(remote_payload, "ensure_packages", lambda pkgs: None)
-        monkeypatch.setattr(remote_payload, "write_sparse_snapshot_ply", lambda p, pts: p.write_bytes(b"ply"))
-        remote_payload.run_reconstruct(validate_job_submission(submission))
-        events = [
-            json.loads(line)
-            for line in (out_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
+    in_dir = tmp_path / "inputs"
+    out_dir = tmp_path / "out"
+    _seed_multicam_images(in_dir / "capture", groups)
+    (in_dir / "reconstruction").mkdir(parents=True, exist_ok=True)
+    (in_dir / "reconstruction" / "colmap-match-pairs.txt").write_bytes(pairs_bytes)
+    events: list[dict[str, Any]] = []
+    summary = kernels_cli.run_reconstruct_job(
+        submission,
+        inputs_dir=in_dir,
+        output_dir=out_dir,
+        emit_fn=events.append,
+        query_gpu_fn=lambda: {},
+        write_sparse_snapshot_fn=lambda p, pts: p.write_bytes(b"ply"),
+    )
+    assert summary["cameraGroups"] == expected_groups
 
     # Heterogeneous extraction ran once per group with SINGLE mode and exact model.
     assert len(trace["extract"]) == 3
@@ -764,7 +636,7 @@ def test_prepare_training_frames_forwards_max_res_to_undistort(tmp_path: Path, m
         seen_max_res.append(max_image_size)
         raise RuntimeError("stop-here")
 
-    monkeypatch.setattr(cuda_train, "undistort_colmap_to_pinhole", _spy_undistort)
+    monkeypatch.setattr(gsplat_trainer, "undistort_colmap_to_pinhole", _spy_undistort)
     monkeypatch.setitem(sys.modules, "torch", types.ModuleType("torch"))
     fake_pil = types.ModuleType("PIL")
     fake_pil.Image = types.SimpleNamespace()
@@ -772,7 +644,7 @@ def test_prepare_training_frames_forwards_max_res_to_undistort(tmp_path: Path, m
     monkeypatch.setitem(sys.modules, "PIL.Image", fake_pil.Image)
 
     with pytest.raises(RuntimeError, match="stop-here"):
-        cuda_train.prepare_training_frames(
+        gsplat_trainer.prepare_training_frames(
             pycolmap=object(),
             sparse_dir=tmp_path / "sp",
             images_dir=tmp_path / "im",
@@ -781,127 +653,6 @@ def test_prepare_training_frames_forwards_max_res_to_undistort(tmp_path: Path, m
             device="cpu",
         )
     assert seen_max_res == [2160]
-
-
-# ---------------------------------------------------------------------------
-# 6. MockRunner & colab_bridge parity / launcher bundling
-# ---------------------------------------------------------------------------
-
-
-def test_mock_runner_and_colab_bridge_multicam_parity(tmp_path: Path):
-    store = JobStore(tmp_path / "mock-store")
-    pairs = b"cam-01-wide/w1.jpg cam-02-ultra/u1.jpg\n"
-    w1, u1 = b"wide1", b"ultra1"
-    rec, _ = store.create_or_get_job(
-        {
-            "jobId": "mock-mc-1",
-            "stage": "reconstruct",
-            "attemptId": "a1",
-            "sourceCaptureId": "c1",
-            "reconstructionConfig": {
-                "solver": "glomap",
-                "matcher": "pairs",
-                "cameraGrouping": "per_folder",
-                "cameraModelsByGroup": {"cam-01-wide": "simple-radial", "cam-02-ultra": "opencv"},
-                "matchPairsPath": "colmap-match-pairs.txt",
-            },
-            "files": [
-                _file_entry("capture", "cam-01-wide/w1.jpg", w1),
-                _file_entry("capture", "cam-02-ultra/u1.jpg", u1),
-                _file_entry("reconstruction", "colmap-match-pairs.txt", pairs),
-            ],
-        }
-    )
-    for role, rel, blob in (
-        ("capture", "cam-01-wide/w1.jpg", w1),
-        ("capture", "cam-02-ultra/u1.jpg", u1),
-        ("reconstruction", "colmap-match-pairs.txt", pairs),
-    ):
-        store.receive_file_chunk(
-            job_id=rec.job_id,
-            role=role,
-            relative_path=rel,
-            offset=0,
-            total_bytes=len(blob),
-            expected_sha256=sha256_bytes(blob),
-            is_final=True,
-            data=blob,
-        )
-
-    runner = MockRunner(store, step_delay_seconds=0.01)
-    runner.execute(rec, threading.Event())
-    done = store.get_job(rec.job_id)
-    assert done is not None and done.state == "succeeded"
-    expected = [
-        {"group": "cam-01-wide", "totalImages": 1, "registeredImages": 1, "cameraModel": "SIMPLE_RADIAL"},
-        {"group": "cam-02-ultra", "totalImages": 1, "registeredImages": 1, "cameraModel": "OPENCV"},
-    ]
-    assert done.result is not None and done.result["cameraGroups"] == expected
-    events = store.read_events_after(rec.job_id, 0)
-    assert any(ev.get("subphase") == "match:pairs" and "1 pairs" in ev.get("detail", "") for ev in events)
-
-    # Verify ColabBridgeRunner bundles all updated modules and propagates cameraGroups into result.
-    bridge_store = JobStore(tmp_path / "bridge-store")
-    brec, _ = bridge_store.create_or_get_job(
-        {
-            "jobId": "colab-mc-1",
-            "stage": "reconstruct",
-            "attemptId": "a2",
-            "sourceCaptureId": "c2",
-            "reconstructionConfig": {"cameraGrouping": "per_folder"},
-            "files": [_file_entry("capture", "cam-01-wide/w1.jpg", w1)],
-        }
-    )
-    bridge_store.receive_file_chunk(
-        job_id=brec.job_id,
-        role="capture",
-        relative_path="cam-01-wide/w1.jpg",
-        offset=0,
-        total_bytes=len(w1),
-        expected_sha256=sha256_bytes(w1),
-        is_final=True,
-        data=w1,
-    )
-
-    def _fake_colab(args: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
-        if len(args) > 1 and args[1] == "exec" and "_colab_poll.py" in args[-1]:
-            payload = {
-                "events": [
-                    {
-                        "kind": "finished",
-                        "phase": "completed",
-                        "detail": "GLOMAP registered 1 images",
-                        "reconstruction": {"solver": "glomap", "cameraGroups": expected},
-                    }
-                ],
-                "finished": True,
-            }
-            return subprocess.CompletedProcess(args, 0, "SPLAT_POLL_JSON:" + json.dumps(payload), "")
-        return subprocess.CompletedProcess(args, 0, "OK", "")
-
-    bridge = ColabBridgeRunner(
-        bridge_store,
-        config=ColabBridgeConfig(gpu="L4", poll_interval_seconds=0.01),
-        command_runner=_fake_colab,
-    )
-    launcher = bridge._write_remote_launcher(brec)
-    launcher_src = launcher.read_text(encoding="utf-8")
-    for mod_name in ("colmap_utils.py", "protocol.py", "cuda_train.py", "remote_payload.py"):
-        assert f"'{mod_name}'" in launcher_src or f'"{mod_name}"' in launcher_src
-    assert "extract_features_grouped" in launcher_src
-    assert "compute_camera_group_stats" in launcher_src
-    assert "build_undistort_camera_options" in launcher_src
-
-    bridge.start("colab-mc-1")
-    deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline:
-        cur = bridge_store.get_job("colab-mc-1")
-        if cur and cur.state in ("succeeded", "failed", "cancelled"):
-            break
-        time.sleep(0.02)
-    cur = bridge_store.get_job("colab-mc-1")
-    assert cur is not None and cur.state == "succeeded"
-    assert cur.result is not None and cur.result["cameraGroups"] == expected
 
 
 def test_compute_camera_group_stats_supports_pybind11_non_dict_mappings():
