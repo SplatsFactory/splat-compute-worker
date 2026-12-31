@@ -479,6 +479,7 @@ def run_gsplat_training(
     train_psnr: float | None = None
     eval_psnr: float | None = None
     last_eval_step = 0
+    done = 0
     t0 = time.monotonic()
 
     def _zero_grads() -> None:
@@ -558,24 +559,23 @@ def run_gsplat_training(
             gt = renders = info = l1 = ssim_loss = opacity_reg = scale_reg = loss = None
             _zero_grads()
             torch.cuda.empty_cache()
-            if phase == "optimizer":
-                # Some parameters or Adam moments may already have moved, so this state is not
-                # safe to train on or save.
-                raise RuntimeError(
-                    f"CUDA out of memory while updating splats at step {step + 1}; "
-                    "lower maxSplats or maxResolution"
-                )
-            if phase == "strategy" and not _splat_tensors_are_consistent(params, optimizers):
-                raise RuntimeError(
-                    f"CUDA out of memory while adding splats at step {step + 1}; "
-                    "lower maxSplats or maxResolution"
-                )
             oom_streak += 1
-            if oom_streak > MAX_CONSECUTIVE_OOMS:
-                raise RuntimeError(
-                    f"CUDA out of memory on {oom_streak} consecutive steps (step {step + 1}); "
-                    "lower maxSplats or maxResolution"
+            # An interrupted update can leave tensors of different sizes. Training can't go on with
+            # those, but the splats they all still hold can be saved.
+            intact = phase == "forward" or _splat_tensors_are_consistent(params, optimizers)
+            if not intact or oom_streak > MAX_CONSECUTIVE_OOMS:
+                if done == 0:
+                    raise RuntimeError(
+                        "CUDA out of memory before the first step finished; lower maxSplats or maxResolution"
+                    )
+                _warn(
+                    f"The GPU ran out of memory at step {step + 1} of {iters}, so training stopped early. "
+                    "The splat was saved as it was. Next time, use fewer splats or smaller photos"
                 )
+                if not intact:
+                    count = min(params[name].shape[0] for name in params)
+                    params = {name: params[name].detach()[:count] for name in params}
+                break
             strategy.refine_stop_iter = min(strategy.refine_stop_iter, step)
             _warn(
                 f"CUDA out of memory at step {step + 1}; stopped adding splats at "
@@ -672,8 +672,8 @@ def run_gsplat_training(
                 _warn(f"Could not write the step {done} checkpoint: {exc}")
             torch.cuda.empty_cache()
 
-    if eval_frames and last_eval_step < iters:
-        _evaluate(iters)
+    if eval_frames and last_eval_step < done:
+        _evaluate(done)
 
     # Adam keeps two extra copies of every splat; release them before the full-size export.
     _zero_grads()
@@ -683,7 +683,7 @@ def run_gsplat_training(
     _export_full_ply(params, norm_scale, final_ply)
     return {
         "cancelled": False,
-        "iterations": iters,
+        "iterations": done,
         "splatCount": int(params["means"].shape[0]),
         "finalPly": final_ply,
         "frameCount": len(frames),

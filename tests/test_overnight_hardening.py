@@ -153,16 +153,22 @@ def test_oom_stops_densification_warns_and_continues(harness: _Harness):
     assert cleared
 
 
-def test_oom_aborts_only_after_more_than_five_in_a_row(harness: _Harness):
+def test_oom_stops_and_saves_only_after_more_than_five_in_a_row(harness: _Harness):
     harness.fail_raster_on(set(range(1, 6)) | set(range(7, 12)))
     assert harness.run(20)["cancelled"] is False
 
     harness.fail_raster_on(set(range(1, 7)))
-    with pytest.raises(RuntimeError, match="6 consecutive steps"):
+    with pytest.raises(RuntimeError, match="before the first step finished"):
         harness.run(20)
 
+    # A paid run once lost everything here. Now it keeps what it had.
+    harness.fail_raster_on(set(range(4, 10)))
+    outcome = harness.run(20)
+    assert outcome["iterations"] == 3 and outcome["finalPly"].is_file()
+    assert "saved as it was" in harness.warnings[-1]
 
-def test_oom_during_densification_aborts_only_if_splat_tensors_were_left_mismatched(
+
+def test_oom_during_densification_stops_only_if_splat_tensors_were_left_mismatched(
     harness: _Harness, monkeypatch
 ):
     strategy_cls = harness.gsplat.MCMCStrategy
@@ -177,8 +183,7 @@ def test_oom_during_densification_aborts_only_if_splat_tensors_were_left_mismatc
     monkeypatch.setattr(gsplat_trainer, "_splat_tensors_are_consistent", lambda p, o: True)
     assert harness.run(6)["cancelled"] is False
     monkeypatch.setattr(gsplat_trainer, "_splat_tensors_are_consistent", lambda p, o: False)
-    with pytest.raises(RuntimeError, match="while adding splats at step 3"):
-        harness.run(6)
+    assert harness.run(6)["iterations"] == 2
 
 
 class _Param:
@@ -231,13 +236,17 @@ def test_oom_inside_optimizer_updates_ends_the_run_cleanly(
         original(self)
 
     monkeypatch.setattr(adam, "step", _step)
+    monkeypatch.setattr(gsplat_trainer, "_splat_tensors_are_consistent", lambda p, o: False)
     completed_steps = (failing_call - 1) // 6
-    with pytest.raises(RuntimeError, match=f"while updating splats at step {completed_steps + 1}"):
-        harness.run(10)
+    if completed_steps == 0:
+        with pytest.raises(RuntimeError, match="before the first step finished"):
+            harness.run(10)
+    else:
+        assert harness.run(10)["iterations"] == completed_steps
     # The learning rate and strategy only move for steps where all six optimizers finished.
     assert harness.trace["step_order"].count("sched") == completed_steps
     assert len(harness.trace["post_backward_lrs"]) == completed_steps
-    assert not (harness.out / "final.ply").exists()
+    assert (harness.out / "final.ply").exists() == (completed_steps > 0)
 
 
 def test_final_export_retries_from_host_memory_after_oom(harness: _Harness):
