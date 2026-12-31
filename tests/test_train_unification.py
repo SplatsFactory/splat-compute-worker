@@ -454,7 +454,7 @@ def test_run_train_job_undistorts_scales_maxres_and_streams_from_disk(
     assert len(trace["decoded_paths"]) == 3
     assert len(set(trace["decoded_paths"])) == 3
     assert set(trace["decoded_paths"]).issubset(set(names))
-    assert trace["resized_calls"] == [(p, (1000, 500)) for p in trace["decoded_paths"]]
+    assert sorted(trace["resized_calls"]) == sorted((p, (1000, 500)) for p in trace["decoded_paths"])
     assert len(trace["export_calls"]) == 1
 
 

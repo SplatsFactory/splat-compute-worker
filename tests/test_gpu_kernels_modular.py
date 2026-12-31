@@ -544,6 +544,7 @@ def _install_mcmc_training_mocks(
     frame_names: list[str],
 ) -> dict[str, Any]:
     """Install lightweight numeric mocks to verify MCMC LR decay, reg losses, shuffling, packed & mip."""
+    monkeypatch.setattr(gsplat_trainer.os, "cpu_count", lambda: 1)  # One reader, so photos load in training order.
     trace: dict[str, Any] = {
         "strategy_kwargs": [],
         "post_backward_lrs": [],

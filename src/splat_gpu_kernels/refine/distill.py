@@ -20,24 +20,28 @@ def scaled_refine_dims(w: int, h: int, max_res: int) -> tuple[int, int, float]:
     return max(16, int(round(w * scale))), max(16, int(round(h * scale))), scale
 
 
-def load_frame_tensor_cuda(
-    path: Path,
-    target_w: int,
-    target_h: int,
-    *,
-    device: str = "cuda",
-) -> Any:
-    """Stream a single RGB image from disk onto `device` as a `(1, H, W, 3)` float32 tensor in `[0, 1]`."""
+def load_frame_array(path: Path, target_w: int, target_h: int) -> Any:
+    """Read a single RGB image from disk as a `(H, W, 3)` uint8 array. Safe on any thread."""
     import numpy as np
-    import torch
     from PIL import Image
 
     with Image.open(path) as pil:
         rgb = pil.convert("RGB")
         if rgb.size != (target_w, target_h):
             rgb = rgb.resize((target_w, target_h), Image.BILINEAR)
-        arr = np.array(rgb, dtype=np.uint8)
-    return torch.from_numpy(arr).to(device=device, dtype=torch.float32)[None] / 255.0
+        return np.array(rgb, dtype=np.uint8)
+
+
+def frame_tensor(array: Any, *, device: str = "cuda") -> Any:
+    """Move a `load_frame_array` result onto `device` as a `(1, H, W, 3)` float32 tensor in `[0, 1]`."""
+    import torch
+
+    return torch.from_numpy(array).to(device=device, dtype=torch.float32)[None] / 255.0
+
+
+def load_frame_tensor_cuda(path: Path, target_w: int, target_h: int, *, device: str = "cuda") -> Any:
+    """Stream a single RGB image from disk onto `device`."""
+    return frame_tensor(load_frame_array(path, target_w, target_h), device=device)
 
 
 def make_gsplat_colors(params: dict[str, Any]) -> Any:

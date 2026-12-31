@@ -3,18 +3,28 @@
 from __future__ import annotations
 
 import math
+import os
 import random
 import stat
 import threading
 import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from itertools import islice
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Iterator
 
 if TYPE_CHECKING:
     import numpy as np
 
 from ..reconstruct.undistort import camera_intrinsics, safe_image_path, undistort_colmap_to_pinhole
-from ..refine.distill import load_frame_tensor_cuda, make_gsplat_colors, scaled_refine_dims
+from ..refine.distill import (
+    frame_tensor,
+    load_frame_array,
+    load_frame_tensor_cuda,
+    make_gsplat_colors,
+    scaled_refine_dims,
+)
 from ..refine.geometry import split_holdout_indices
 from .preview_ply import SH_C0, export_compact_gsplat_preview_ply
 
@@ -225,6 +235,28 @@ def split_train_eval_frames(
     if not eval_idx or len(train_idx) < MIN_TRAIN_FRAMES_WITH_HOLDOUT:
         return frames, []
     return [frames[i] for i in train_idx], [frames[i] for i in eval_idx]
+
+
+def shuffled_forever(frames: list[dict[str, Any]], rng: random.Random) -> Iterator[dict[str, Any]]:
+    """Every frame once in random order, then again in another order."""
+    order = list(range(len(frames)))
+    while True:
+        rng.shuffle(order)
+        yield from (frames[i] for i in order)
+
+
+def photos_ahead(frames: Iterator[dict[str, Any]]) -> Iterator[tuple[dict[str, Any], Any]]:
+    """Read the next photos on other threads. One 4K JPEG can take longer to read than a step to train."""
+    workers = min(8, os.cpu_count() or 1)
+    waiting: deque[tuple[dict[str, Any], Any]] = deque()
+    with ThreadPoolExecutor(workers) as pool:
+        for frame in frames:
+            waiting.append((frame, pool.submit(load_frame_array, frame["path"], frame["w"], frame["h"])))
+            if len(waiting) > 2 * workers:
+                ready, photo = waiting.popleft()
+                yield ready, photo.result()
+        for ready, photo in waiting:
+            yield ready, photo.result()
 
 
 def prune_preview_plys(output_dir: Path, keep: int = PREVIEW_PLYS_TO_KEEP) -> None:
@@ -441,10 +473,7 @@ def run_gsplat_training(
     train_frames, eval_frames = split_train_eval_frames(frames, int(eval_split_every or 0))
     if int(eval_split_every or 0) > 0 and not eval_frames:
         _warn(f"Too few frames ({len(frames)}) to hold any out for evaluation; training on all of them")
-    n_frames = len(train_frames)
-    frame_order = list(range(n_frames))
-    rng.shuffle(frame_order)
-    epoch_cursor = 0
+    photos = photos_ahead(islice(shuffled_forever(train_frames, rng), iters))
     non_finite_streak = 0
     oom_streak = 0
     train_psnr: float | None = None
@@ -489,17 +518,13 @@ def run_gsplat_training(
         if cancel_ev is not None and cancel_ev.is_set():
             return {"cancelled": True, "step": step}
 
-        if epoch_cursor >= n_frames:
-            rng.shuffle(frame_order)
-            epoch_cursor = 0
-        fr = train_frames[frame_order[epoch_cursor]]
-        epoch_cursor += 1
+        fr, photo = next(photos)
         sh_deg = min(3, step // 1000)
         gt = renders = info = l1 = ssim_loss = opacity_reg = scale_reg = loss = None
         out_of_memory = False
         phase = "forward"
         try:
-            gt = load_frame_tensor_cuda(fr["path"], fr["w"], fr["h"], device=device)
+            gt = frame_tensor(photo, device=device)
             renders, info = _render_frame(
                 params, fr, sh_degree=sh_deg, rasterize_mode=rasterize_mode
             )
