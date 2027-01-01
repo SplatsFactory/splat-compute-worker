@@ -12,7 +12,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from itertools import islice
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterator
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator
 
 if TYPE_CHECKING:
     import numpy as np
@@ -223,6 +223,14 @@ def prepare_training_frames(
     scaled_centers = centers * norm_scale
     scene_scale = float((scaled_centers - scaled_centers.mean(0)).norm(dim=1).max()) * 1.1
     return frames, colmap_model, norm_scale, scene_scale
+
+
+def initial_colors(colors: Iterable[Any]) -> list[list[float]]:
+    """Point colours from 0 to 1, with grey for the points COLMAP left uncoloured at (0, 0, 0).
+
+    gsplat clamps colours at black, where the gradient is zero, so a black splat never changes.
+    """
+    return [[c / 255.0 for c in color] if any(color) else [0.5, 0.5, 0.5] for color in colors]
 
 
 def split_train_eval_frames(
@@ -439,7 +447,7 @@ def run_gsplat_training(
     )
 
     pts_xyz = np.array([p.xyz for p in model.points3D.values()], dtype=np.float32) * norm_scale
-    pts_rgb = np.array([p.color for p in model.points3D.values()], dtype=np.float32) / 255.0
+    pts_rgb = np.array(initial_colors(p.color for p in model.points3D.values()), dtype=np.float32)
     n_pts = pts_xyz.shape[0]
     init_scales = compute_knn_initial_scales(pts_xyz, init_scale=0.1, k=3)
 
