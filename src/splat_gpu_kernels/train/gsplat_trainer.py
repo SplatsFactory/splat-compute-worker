@@ -33,6 +33,10 @@ MAX_CONSECUTIVE_OOMS = 5
 MIN_TRAIN_FRAMES_WITH_HOLDOUT = 4
 DEFAULT_EVAL_INTERVAL_STEPS = 2500
 PREVIEW_PLYS_TO_KEEP = 2
+# In units of the median camera distance. gsplat's example uses 1.6e-4 times the farthest camera's
+# distance, so a few far cameras move every splat too far and the scene falls apart. On photos
+# left out of training, larger values scored worse on two real scenes, and half of this scored the same.
+MEANS_LR = 8e-5
 # Six other real runs never dipped more than 2.7 dB. The run that collapsed fell 9.5 dB and stayed down.
 COLLAPSE_SCORES = 12
 COLLAPSE_DROP_DB = 5.0
@@ -163,10 +167,10 @@ def prepare_training_frames(
     max_res: int = 0,
     device: str = "cuda",
     on_undistort_progress: Callable[[str], None] | None = None,
-) -> tuple[list[dict[str, Any]], Any, float, float]:
+) -> tuple[list[dict[str, Any]], Any, float]:
     """Undistort cameras to PINHOLE, read header-only dimensions, apply maxResolution, and normalize poses.
 
-    Returns `(frames, colmap_model, norm_scale, scene_scale)`. Each frame holds ONLY lightweight
+    Returns `(frames, colmap_model, norm_scale)`. Each frame holds ONLY lightweight
     metadata and its file path on disk — pixel data is never preloaded here.
     """
     import torch
@@ -223,9 +227,7 @@ def prepare_training_frames(
     for fr in frames:
         fr["w2c"] = fr["w2c"].clone()
         fr["w2c"][:3, 3] *= norm_scale
-    scaled_centers = centers * norm_scale
-    scene_scale = float((scaled_centers - scaled_centers.mean(0)).norm(dim=1).max()) * 1.1
-    return frames, colmap_model, norm_scale, scene_scale
+    return frames, colmap_model, norm_scale
 
 
 def initial_colors(colors: Iterable[Any]) -> list[list[float]]:
@@ -450,7 +452,7 @@ def run_gsplat_training(
         if callable(on_warning):
             on_warning(detail)
 
-    frames, model, norm_scale, scene_scale = prepare_training_frames(
+    frames, model, norm_scale = prepare_training_frames(
         pycolmap=pycolmap,
         sparse_dir=sparse_dir,
         images_dir=images_dir,
@@ -478,7 +480,7 @@ def run_gsplat_training(
         }
     )
     optimizers = {
-        "means": torch.optim.Adam([params["means"]], lr=1.6e-4 * scene_scale),
+        "means": torch.optim.Adam([params["means"]], lr=MEANS_LR),
         "scales": torch.optim.Adam([params["scales"]], lr=5e-3),
         "quats": torch.optim.Adam([params["quats"]], lr=1e-3),
         "opacities": torch.optim.Adam([params["opacities"]], lr=5e-2),

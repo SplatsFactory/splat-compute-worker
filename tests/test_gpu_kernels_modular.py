@@ -912,8 +912,9 @@ def test_run_gsplat_training_mcmc_lr_decay_reg_shuffle_packed_and_mip(tmp_path: 
     # 1. ExponentialLR decays means LR to 1% of initial over `iters` steps.
     assert math.isclose(trace["scheduler_gamma"], 0.01 ** (1.0 / iters), rel_tol=1e-9)
     assert len(trace["post_backward_lrs"]) == iters
-    # Initial lr = 1.6e-4 * scene_scale; after 1 step it is initial * gamma; after `iters` steps it is initial * 0.01.
+    # The same start for every scene, however far out its farthest camera is, then down to 1% of it.
     initial_lr = trace["post_backward_lrs"][0] / trace["scheduler_gamma"]
+    assert math.isclose(initial_lr, gsplat_trainer.MEANS_LR, rel_tol=1e-6)
     assert math.isclose(trace["post_backward_lrs"][-1], initial_lr * 0.01, rel_tol=1e-6)
     assert trace["post_backward_lrs"][-1] < trace["post_backward_lrs"][0]
 
