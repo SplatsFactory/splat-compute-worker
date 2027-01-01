@@ -123,6 +123,13 @@ def test_uncoloured_points_start_grey_because_black_ones_never_train():
     assert gsplat_trainer.initial_colors([(0, 0, 0), (255, 0, 51)]) == [[0.5, 0.5, 0.5], [1.0, 0.0, 0.2]]
 
 
+def test_a_collapsed_run_stops_but_one_with_uneven_photos_goes_on():
+    uneven = [15.0, 25.0] * 30
+    gsplat_trainer.stop_if_collapsed(uneven + [15.0] * 6, 16251, 30000)
+    with pytest.raises(RuntimeError, match="step 17751 of 30000.*from 20.0 to 14.0 dB"):
+        gsplat_trainer.stop_if_collapsed(uneven + [14.0] * 12, 17751, 30000)
+
+
 @pytest.mark.parametrize("bad", [math.nan, math.inf])
 def test_non_finite_loss_skips_the_step_and_training_finishes(harness: _Harness, bad: float):
     harness.bad_loss_on({3, 4}, bad)

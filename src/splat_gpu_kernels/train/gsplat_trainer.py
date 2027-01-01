@@ -33,6 +33,9 @@ MAX_CONSECUTIVE_OOMS = 5
 MIN_TRAIN_FRAMES_WITH_HOLDOUT = 4
 DEFAULT_EVAL_INTERVAL_STEPS = 2500
 PREVIEW_PLYS_TO_KEEP = 2
+# Six other real runs never dipped more than 2.7 dB. The run that collapsed fell 9.5 dB and stayed down.
+COLLAPSE_SCORES = 12
+COLLAPSE_DROP_DB = 5.0
 
 
 def compute_knn_initial_scales(
@@ -281,6 +284,17 @@ def prune_preview_plys(output_dir: Path, keep: int = PREVIEW_PLYS_TO_KEEP) -> No
         stale.unlink(missing_ok=True)
 
 
+def stop_if_collapsed(scores: list[float], done: int, iters: int) -> None:
+    """Raise once the average of the last scores is far below the best such average."""
+    n = COLLAPSE_SCORES
+    means = [sum(scores[i - n : i]) / n for i in range(n, len(scores) + 1)]
+    if means and max(means) - means[-1] > COLLAPSE_DROP_DB:
+        raise RuntimeError(
+            f"Stopped at step {done} of {iters} because the splat was falling apart. Its picture score "
+            f"dropped from {max(means):.1f} to {means[-1]:.1f} dB, and going on would waste the rest of the run"
+        )
+
+
 def _psnr(render: Any, target: Any) -> float:
     mse = float(((render.detach().clamp(0, 1) - target) ** 2).mean())
     return round(-10.0 * math.log10(max(mse, 1e-8)), 2)
@@ -484,6 +498,7 @@ def run_gsplat_training(
     photos = photos_ahead(islice(shuffled_forever(train_frames, rng), iters))
     non_finite_streak = 0
     oom_streak = 0
+    scores: list[float] = []
     train_psnr: float | None = None
     eval_psnr: float | None = None
     last_eval_step = 0
@@ -625,6 +640,8 @@ def run_gsplat_training(
             if eval_psnr is not None:
                 progress["evalPsnr"] = eval_psnr
             on_progress(progress)
+            scores.append(train_psnr)
+            stop_if_collapsed(scores, done, iters)
 
         if callable(on_preview_render) and (done % render_interval == 0 or done == iters):
             img_out = renders[0].detach().clamp(0, 1)
