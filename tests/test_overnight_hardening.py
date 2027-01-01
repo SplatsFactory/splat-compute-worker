@@ -119,6 +119,10 @@ def harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Harness:
 # --- Training loop ---------------------------------------------------------------------------
 
 
+def test_uncoloured_points_start_grey_because_black_ones_never_train():
+    assert gsplat_trainer.initial_colors([(0, 0, 0), (255, 0, 51)]) == [[0.5, 0.5, 0.5], [1.0, 0.0, 0.2]]
+
+
 @pytest.mark.parametrize("bad", [math.nan, math.inf])
 def test_non_finite_loss_skips_the_step_and_training_finishes(harness: _Harness, bad: float):
     harness.bad_loss_on({3, 4}, bad)
