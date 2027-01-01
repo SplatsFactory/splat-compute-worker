@@ -387,7 +387,7 @@ def test_prepare_training_frames_undistorts_scales_and_never_preloads(tmp_path: 
 
     import pycolmap
 
-    frames, _, _, _ = gsplat_trainer.prepare_training_frames(
+    frames, _, _ = gsplat_trainer.prepare_training_frames(
         pycolmap=pycolmap,
         sparse_dir=sp,
         images_dir=cap,
